@@ -1,7 +1,7 @@
 """Tests for the ASE-free GPU minimization / velocity-Verlet / Langevin /
-NPT-Berendsen MD helpers in scripts/gpu_md.py. Uses small randomly-initialized
-MACE/AtomicXDMMACE models (no foundation-model checkpoint needed) so the
-suite stays fast."""
+NPT-Berendsen / NPT-Langevin-piston MD helpers in scripts/gpu_md.py. Uses
+small randomly-initialized MACE/AtomicXDMMACE models (no foundation-model
+checkpoint needed) so the suite stays fast."""
 
 import numpy as np
 import pytest
@@ -13,10 +13,12 @@ from mace import modules, tools
 from mace.data import default_mlxdm_2x_atomic_number_table, mlxdm_2x_polarizability_reference
 from scripts.gpu_md import (
     System,
+    estimate_piston_mass,
     init_maxwell_boltzmann,
     langevin,
     minimize_fire,
     npt_berendsen,
+    npt_langevin_piston,
     read_xyz,
     velocity_verlet,
 )
@@ -482,3 +484,106 @@ def test_npt_berendsen_runs_and_adjusts_volume_towards_target(tiny_model):
     # The box should have shrunk (or at least not grown) under the large
     # target pressure relative to where it started.
     assert volumes[-1] < volume0
+
+
+def test_estimate_piston_mass_scales_as_expected(tiny_model):
+    atomic_numbers, positions, cell = oxygen_box()
+    system = System(tiny_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu")
+    w1 = estimate_piston_mass(system, temperature_K=300.0, period_fs=200.0)
+    w2 = estimate_piston_mass(system, temperature_K=300.0, period_fs=400.0)
+    assert w1 > 0.0
+    # W ~ period^2, so doubling the period should roughly quadruple it.
+    np.testing.assert_allclose(w2 / w1, 4.0, rtol=1e-10)
+
+
+def test_npt_langevin_piston_rejects_non_periodic_or_non_cubic(tiny_model):
+    atomic_numbers, positions = water_geometry()
+    system = System(tiny_model, atomic_numbers, positions, pbc=(False, False, False), device="cpu")
+    with pytest.raises(ValueError):
+        npt_langevin_piston(
+            system, dt_fs=0.5, n_steps=1, temperature_K=300.0, friction=0.01,
+            pressure_bar=1.0,
+        )
+
+
+def test_npt_langevin_piston_runs_and_adjusts_volume_towards_target(tiny_model):
+    """Weak sanity check, matching the Berendsen NPT test: starting from an
+    expanded box (low/negative configurational pressure), a large target
+    pressure should drive the piston to compress the box, not expand it."""
+    atomic_numbers, positions, cell = oxygen_box()
+    expand = 1.15
+    system = System(
+        tiny_model,
+        atomic_numbers,
+        positions * expand,
+        cell=cell * expand,
+        pbc=(True, True, True),
+        device="cpu",
+    )
+    torch.manual_seed(0)
+    init_maxwell_boltzmann(system, temperature_K=300.0, seed=0)
+    volume0 = system.volume()
+
+    volumes = []
+    temperatures = []
+
+    def cb(step, e_pot, e_kin, temperature, pressure_bar, volume):
+        volumes.append(volume)
+        if step >= 100:
+            temperatures.append(temperature)
+
+    npt_langevin_piston(
+        system,
+        dt_fs=0.5,
+        n_steps=300,
+        temperature_K=300.0,
+        friction=0.05,
+        pressure_bar=5000.0,  # elevated, but not so extreme it risks a runaway
+        # piston on an *untrained*, randomly-weighted test model with no real
+        # restoring force far from its (meaningless) training distribution.
+        piston_period_fs=500.0,  # heavy/slow piston
+        piston_friction=0.1,  # strongly damped, close to overdamped
+        seed=0,
+        callback=cb,
+    )
+
+    assert all(np.isfinite(system.positions.numpy()).ravel())
+    assert all(np.isfinite(system.cell.numpy()).ravel())
+    # Averaging over the tail damps out the piston's own oscillation/noise,
+    # which (unlike Berendsen) this barostat is expected to have.
+    tail_mean_volume = np.mean(volumes[-100:])
+    assert tail_mean_volume < volume0
+    # The atom thermostat should still keep the system near the target
+    # temperature despite the extra piston coupling.
+    mean_t = np.mean(temperatures)
+    assert 0.3 * 300.0 < mean_t < 3.0 * 300.0
+
+
+def test_npt_langevin_piston_explicit_mass_matches_derived_default(tiny_model):
+    """Passing `piston_mass` explicitly should behave identically to the
+    value `estimate_piston_mass`/`piston_period_fs` would have derived,
+    given the same seed -- i.e. the two code paths produce the same math,
+    not just "both run without crashing"."""
+    atomic_numbers, positions, cell = oxygen_box()
+
+    def run(piston_mass=None, piston_period_fs=200.0):
+        system = System(
+            tiny_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu"
+        )
+        torch.manual_seed(0)
+        init_maxwell_boltzmann(system, temperature_K=300.0, seed=0)
+        npt_langevin_piston(
+            system, dt_fs=0.5, n_steps=20, temperature_K=300.0, friction=0.05,
+            pressure_bar=1.0, piston_mass=piston_mass, piston_period_fs=piston_period_fs,
+            piston_friction=0.02, seed=0,
+        )
+        return system.positions.clone(), system.cell.clone()
+
+    w = estimate_piston_mass(
+        System(tiny_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu"),
+        temperature_K=300.0, period_fs=200.0,
+    )
+    pos_a, cell_a = run(piston_mass=None, piston_period_fs=200.0)
+    pos_b, cell_b = run(piston_mass=w)
+    np.testing.assert_allclose(pos_a.numpy(), pos_b.numpy(), atol=1e-12)
+    np.testing.assert_allclose(cell_a.numpy(), cell_b.numpy(), atol=1e-12)

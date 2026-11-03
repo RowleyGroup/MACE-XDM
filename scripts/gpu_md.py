@@ -1,7 +1,8 @@
 ###########################################################################################
-# GPU-resident geometry minimization and velocity-Verlet/Langevin/NPT-Berendsen
-# MD for MACE models -- including the MACEXDMDispersion combined potential
-# (short-range MACE-PBE0 energy + MACE-XDM dispersion correction).
+# GPU-resident geometry minimization and velocity-Verlet/Langevin/
+# NPT-Berendsen/NPT-Langevin-piston MD for MACE models -- including the
+# MACEXDMDispersion combined potential (short-range MACE-PBE0 energy +
+# MACE-XDM dispersion correction).
 #
 # Runs directly against a loaded `torch.nn.Module` -- no ASE `Atoms`,
 # `Calculator` or `Dynamics` classes are used anywhere in this file. Atomic
@@ -24,8 +25,15 @@
 # cutoff -- see `build_xdm_atomic_data`/`XDMDispersionEnergy` for the
 # periodic pair-finding this feeds. Stress/virial (`compute_stress=True`)
 # works for both plain MACE models and the combined potential, for any
-# periodic (`pbc`) structure; `npt_berendsen` below additionally requires a
-# cubic (orthorhombic-diagonal) cell.
+# periodic (`pbc`) structure; `npt_berendsen`/`npt_langevin_piston` below
+# additionally require a cubic (orthorhombic-diagonal) cell. The two NPT
+# integrators trade off differently: `npt_berendsen` deterministically
+# relaxes toward the target pressure (simple, always stable, but not the
+# correct NPT ensemble); `npt_langevin_piston` (NAMD's "Langevin piston",
+# Feller et al. 1995) is a proper extended-system stochastic barostat that
+# samples pressure fluctuations around the target, at the cost of two more
+# parameters (piston mass/friction) that need to be reasonably matched to
+# the system.
 #
 # Usage:
 #   python scripts/gpu_md.py --model mace-pbe0_0_s2.model --device cuda
@@ -645,6 +653,189 @@ def npt_berendsen(
         system.velocities = (
             system.velocities + c1 * accel - c2 * system.velocities + rnd_vel
         )
+
+
+# ---------------------------------------------------------------------------
+# NAMD-style "Langevin piston" NPT (Feller, Zhang, Pastor & Brooks, J. Chem.
+# Phys. 103, 4613 (1995)): an extended-system (MTK/Andersen-style) barostat
+# whose box degree of freedom is itself propagated with Langevin dynamics
+# (friction + random force), rather than npt_berendsen's deterministic weak
+# coupling. Combined here with a Langevin thermostat on the atoms -- the
+# same pairing NAMD itself uses for production NPT.
+#
+# The box's isotropic scale factor eps = ln(V/V0)/3 (equivalently, the cubic
+# edge length L = L0*exp(eps)) is an extra dynamical variable with momentum
+# p_eps and mass (inertia) `piston_mass`. Equations of motion (isotropic MTK
+# form, e.g. Tuckerman & Martyna, J. Phys. Chem. B 104, 159 (2000); this is
+# the simplified version without the particle drag's O(1/N) correction term
+# some derivations include, which vanishes for large N and is dropped here
+# for simplicity):
+#
+#     dr_i/dt   = p_i/m_i + (p_eps/W) r_i
+#     dp_i/dt   = F_i - (p_eps/W) p_i
+#     d(eps)/dt = p_eps/W
+#     d(p_eps)/dt = 3V(P_inst - P_target) - gamma_p p_eps + R(t)
+#
+# with <R(t)R(t')> = 2 gamma_p W kB T delta(t-t'). Integrated below with a
+# BBK (Bruenger-Brooks-Karplus) leapfrog: a half-kick of the piston momentum,
+# a half-kick of the particle velocities (force + Langevin friction/noise,
+# plus the exp(-mu) drag from the piston), an exact exponential box/position
+# rescale-and-drift, then the same two half-kicks again with the
+# recomputed forces/pressure -- the same split-operator structure used by
+# real MTK/NAMD integrators, just with a simpler (BBK rather than a more
+# elaborate symplectic) discretization for each piece.
+# ---------------------------------------------------------------------------
+def estimate_piston_mass(system: "System", temperature_K: float, period_fs: float) -> float:
+    """A rough Andersen/Parrinello-Rahman-style heuristic for the isotropic
+    barostat piston mass `W` [eV*fs^2], chosen so that small-amplitude
+    volume oscillations have a period near `period_fs`:
+    W ~ Nf*kB*T*period^2/(4*pi^2), Nf = 3*n_atoms.
+
+    This does NOT account for the system's actual compressibility (bulk
+    modulus), which the true oscillation period also depends on -- treat it
+    as a starting point for `piston_mass` in `npt_langevin_piston`, not a
+    guarantee; if the piston rings or drifts, tune `piston_mass`/
+    `piston_friction` directly instead of only `piston_period_fs`.
+    """
+    ndof = 3 * system.n_atoms
+    return ndof * KB_EV * temperature_K * period_fs**2 / (4.0 * np.pi**2)
+
+
+def npt_langevin_piston(
+    system: System,
+    dt_fs: float,
+    n_steps: int,
+    temperature_K: float,
+    friction: float,
+    pressure_bar: float,
+    piston_mass: Optional[float] = None,
+    piston_period_fs: float = 200.0,
+    piston_friction: float = 0.01,
+    fixcm: bool = True,
+    seed: Optional[int] = None,
+    callback: Optional[Callable[[int, float, float, float, float, float], None]] = None,
+) -> None:
+    """NAMD-style Langevin piston NPT (see module comment above), cubic
+    cells only.
+
+    `pressure_bar` is the target pressure. `friction`/`temperature_K` are
+    the atom Langevin thermostat's parameters (1/fs, K -- same convention as
+    `langevin`, but integrated here with a simpler BBK scheme so it composes
+    with the piston's own half-kicks). `piston_mass` [eV*fs^2] is the
+    barostat's inertia; leave it None to derive one from `piston_period_fs`
+    via `estimate_piston_mass` (a rough heuristic -- see its docstring).
+    `piston_friction` [1/fs] damps the piston momentum, playing the same
+    role `friction` plays for the atoms (NAMD's "LangevinPistonDecay" is
+    this quantity's inverse).
+
+    Unlike `npt_berendsen`, this samples genuine pressure/volume
+    fluctuations around the target rather than deterministically relaxing
+    toward it, at the cost of two more parameters (`piston_mass`/
+    `piston_friction`) that need to be reasonably matched to the system to
+    avoid a piston that rings or drifts.
+
+    The callback, if given, is called once per step as
+    ``callback(step, e_pot, e_kin, temperature, pressure_bar, volume)``.
+    """
+    if not all(system.pbc):
+        raise ValueError(
+            "npt_langevin_piston requires a fully periodic system (pbc=(True, True, True))."
+        )
+    cell_np = system.cell.detach().cpu().numpy()
+    if not np.allclose(cell_np, np.diag(np.diagonal(cell_np))):
+        raise ValueError(
+            "npt_langevin_piston only supports cubic/orthorhombic (diagonal) cells; "
+            "got a non-diagonal cell matrix."
+        )
+
+    gen = torch.Generator(device="cpu")
+    if seed is not None:
+        gen.manual_seed(seed)
+
+    piston_mass_w = (
+        piston_mass
+        if piston_mass is not None
+        else estimate_piston_mass(system, temperature_K, piston_period_fs)
+    )
+
+    masses = system.masses.unsqueeze(-1)
+    temp = KB_EV * temperature_K
+    pressure_target = pressure_bar * BAR_TO_EV_A3
+    p_eps = 0.0  # piston momentum, eV*fs (conjugate to the dimensionless eps)
+
+    base_unit_shifts = system._unit_shifts.clone()
+    base_disp_unit_shifts = (
+        system._disp_unit_shifts.clone() if system._disp_unit_shifts is not None else None
+    )
+
+    def resync_base_shifts() -> None:
+        nonlocal base_unit_shifts, base_disp_unit_shifts
+        base_unit_shifts = system._unit_shifts.clone()
+        base_disp_unit_shifts = (
+            system._disp_unit_shifts.clone() if system._disp_unit_shifts is not None else None
+        )
+
+    def refresh_shifts() -> None:
+        # The connectivity (edge_index/unit_shifts) only changes on an
+        # explicit rebuild (see resync_base_shifts, called after one); the
+        # *cartesian* shifts derived from it must still track the box on
+        # every step the box itself changes, exactly as in the strain
+        # finite-difference tests -- otherwise positions and shifts
+        # describe inconsistent geometries.
+        new_cell = system.cell
+        system._shifts = base_unit_shifts @ new_cell
+        if base_disp_unit_shifts is not None:
+            system._disp_shifts = base_disp_unit_shifts @ new_cell
+
+    def particle_half_kick(forces: torch.Tensor, mu: float) -> None:
+        accel = system.accelerations(forces)
+        noise = torch.randn((system.n_atoms, 3), generator=gen).to(system.device)
+        noise_std = torch.sqrt(2.0 * friction * temp / masses / KE_FACTOR * (dt_fs / 2.0))
+        v = system.velocities * float(np.exp(-mu))  # drag from the piston coupling
+        v = v + (dt_fs / 2.0) * (accel - friction * v) + noise_std * noise
+        if fixcm and system.n_atoms > 1:
+            com_v = (masses * v).sum(dim=0) / masses.sum()
+            v = v - com_v
+        system.velocities = v
+
+    def piston_half_kick(pressure_now: float) -> None:
+        nonlocal p_eps
+        volume = system.volume()
+        f_piston = 3.0 * volume * (pressure_now - pressure_target)
+        noise = float(torch.randn((1,), generator=gen).item())
+        noise_std = float(np.sqrt(2.0 * piston_friction * piston_mass_w * temp * (dt_fs / 2.0)))
+        p_eps = (
+            p_eps
+            + (dt_fs / 2.0) * (f_piston - piston_friction * p_eps)
+            + noise_std * noise
+        )
+
+    energy, forces, stress = system.energy_forces(compute_stress=True)
+    for step in range(n_steps):
+        pressure_now = system.pressure(stress)
+        if callback is not None:
+            e_kin = system.kinetic_energy()
+            callback(
+                step, energy, e_kin, system.temperature(),
+                pressure_now / BAR_TO_EV_A3, system.volume(),
+            )
+
+        piston_half_kick(pressure_now)
+        particle_half_kick(forces, mu=(p_eps / piston_mass_w) * (dt_fs / 2.0))
+
+        mu_full = (p_eps / piston_mass_w) * dt_fs
+        scale = float(np.exp(mu_full))
+        system.cell = system.cell * scale
+        system.positions = system.positions * scale + dt_fs * system.velocities
+        refresh_shifts()
+
+        if system.maybe_rebuild_neighbors():
+            resync_base_shifts()
+        energy, forces, stress = system.energy_forces(compute_stress=True)
+        pressure_now = system.pressure(stress)
+
+        particle_half_kick(forces, mu=(p_eps / piston_mass_w) * (dt_fs / 2.0))
+        piston_half_kick(pressure_now)
 
 
 # ---------------------------------------------------------------------------
