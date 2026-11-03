@@ -126,6 +126,17 @@ def tiny_combined_model_fixture():
         torch.set_default_dtype(old_dtype)
 
 
+def _cubic_lattice(a: float, reps: int, atomic_number: int):
+    frac = np.array(
+        [(i, j, k) for i in range(reps) for j in range(reps) for k in range(reps)],
+        dtype=float,
+    )
+    cell = np.eye(3) * a * reps
+    positions = frac * a
+    atomic_numbers = np.full(positions.shape[0], atomic_number, dtype=np.int64)
+    return atomic_numbers, positions, cell
+
+
 def oxygen_box():
     """Small periodic simple-cubic lattice of oxygen atoms."""
     a = 3.0
@@ -357,36 +368,60 @@ def test_combined_model_stress_requires_pbc(tiny_combined_model):
 
 
 def test_combined_model_periodic_stress_matches_finite_difference(tiny_combined_model):
-    atomic_numbers, positions, cell = oxygen_box()
+    # a=3.2 (not 3.0, as in oxygen_box()) deliberately avoids the exact
+    # distance ties a=3.0 would create between several periodic images in
+    # this small, highly symmetric cell -- those ties make the *neighbor
+    # list itself* (a hard cutoff, unlike the model's smooth radial envelope)
+    # discontinuous under an infinitesimal strain, which would wrongly look
+    # like a finite-difference mismatch here even though nothing is actually
+    # wrong with the energy/stress formula.
+    atomic_numbers, positions, cell = _cubic_lattice(a=3.2, reps=2, atomic_number=8)
     system = System(
         tiny_combined_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu"
     )
     _, _, stress = system.energy_forces(compute_stress=True)
     volume = system.volume()
 
+    # Perturb the same System's positions/cell directly (as
+    # test_forces_match_finite_difference does for forces), instead of
+    # rebuilding a fresh System/neighbor list per perturbation -- the
+    # neighbor list is a discrete, non-strain-differentiable input (see
+    # above), so it must be held fixed for the comparison to be meaningful;
+    # System's own `rebuild_neighbors` is never called here.
+    base_positions = system.positions.clone()
+    base_cell = system.cell.clone()
+    base_unit_shifts = system._unit_shifts.clone()
+    base_disp_unit_shifts = (
+        system._disp_unit_shifts.clone() if system._disp_unit_shifts is not None else None
+    )
+
+    def apply_strain(strain: torch.Tensor) -> None:
+        # Connectivity (edge_index/unit_shifts) is frozen -- it's a discrete
+        # input, not a differentiable function of strain -- but the
+        # *cartesian* shifts derived from it must be recomputed from the new
+        # (strained) cell, exactly as get_symmetric_displacement does
+        # internally, or positions and shifts would disagree about the
+        # geometry (shifts stale from the original cell).
+        system.positions = base_positions @ strain
+        system.cell = base_cell @ strain
+        new_cell = system.cell
+        system._shifts = base_unit_shifts @ new_cell
+        if base_disp_unit_shifts is not None:
+            system._disp_shifts = base_disp_unit_shifts @ new_cell
+
     eps = 1e-4
     for m, n in [(0, 0), (1, 1), (2, 2)]:
-        strain = np.eye(3)
+        strain = torch.eye(3, dtype=torch.float64)
         strain[m, n] += eps
-        system_plus = System(
-            tiny_combined_model,
-            atomic_numbers,
-            positions @ strain,
-            cell=cell @ strain,
-            pbc=(True, True, True),
-            device="cpu",
-        )
+        apply_strain(strain)
+        e_plus, _, _ = system.energy_forces()
+
         strain[m, n] -= 2 * eps
-        system_minus = System(
-            tiny_combined_model,
-            atomic_numbers,
-            positions @ strain,
-            cell=cell @ strain,
-            pbc=(True, True, True),
-            device="cpu",
-        )
-        e_plus, _, _ = system_plus.energy_forces()
-        e_minus, _, _ = system_minus.energy_forces()
+        apply_strain(strain)
+        e_minus, _, _ = system.energy_forces()
+
+        apply_strain(torch.eye(3, dtype=torch.float64))
+
         numeric = (e_plus - e_minus) / (2 * eps)
         analytic = volume * stress[0, m, n].item()
         assert abs(numeric - analytic) < 1e-3 * max(1.0, abs(numeric)), (m, n, numeric, analytic)
