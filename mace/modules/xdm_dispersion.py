@@ -25,7 +25,7 @@
 # both cases; only how (idx_i, idx_j, r) are produced differs.
 ###########################################################################################
 
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -42,15 +42,50 @@ def _validate_shapes(alpha_free: torch.Tensor, v_free: torch.Tensor) -> None:
     assert alpha_free.dim() == 1
 
 
+def _mirror_pair_mask(idx_i: torch.Tensor, idx_j: torch.Tensor, shifts: torch.Tensor) -> torch.Tensor:
+    """Selects exactly one direction of each undirected pair out of a
+    symmetric directed neighbor list (every (i, j, S) edge's mirror
+    (j, i, -S) is also present, since matscipy's neighbour_list -- unlike
+    the dense/triu path below -- returns both directions).
+
+    For i != j, keeping i < j keeps exactly one of the two, since both
+    directions have the same |i - j| gap. For i == j (an atom interacting
+    with its own periodic image, possible once the cutoff is comparable to
+    the cell size), i < j can't disambiguate, so the tie is broken on the
+    shift vector itself: keep the one whose first nonzero Cartesian
+    component is positive, which likewise keeps exactly one of (S, -S).
+    """
+    eps = 1e-8
+    different = idx_i < idx_j
+    sx, sy, sz = shifts[:, 0], shifts[:, 1], shifts[:, 2]
+    zero_x, zero_y = sx.abs() <= eps, sy.abs() <= eps
+    shift_positive = (sx > eps) | (zero_x & (sy > eps)) | (zero_x & zero_y & (sz > eps))
+    same = (idx_i == idx_j) & shift_positive
+    return different | same
+
+
 class XDMDispersionEnergy(torch.nn.Module):
-    """Becke-Johnson-damped XDM dispersion energy for finite molecules.
+    """Becke-Johnson-damped XDM dispersion energy.
 
     Given per-atom (M1, M2, M3, Veff) -- e.g. from AtomicXDMMACE -- and
     positions, computes the total (summed C6+C8+C10) dispersion energy per
-    molecule in a batch. Output is in Hartree (the natural unit of the XDM
+    structure in a batch. Output is in Hartree (the natural unit of the XDM
     combining-rule formulas, since M1/M2/M3/Veff/alpha_free/v_free are all in
     atomic units); convert to eV (x 27.211386245988) before adding to a MACE
     energy model's output, which is conventionally in eV.
+
+    Pairs are found one of two ways:
+
+    - For finite (non-periodic) molecules, when ``edge_index``/``shifts``
+      are not given: the dense/cell-list search below (see module
+      docstring), restricted to same-graph atoms via ``batch``.
+    - For periodic structures (MD under PBC): pass a precomputed
+      ``edge_index``/``shifts`` pair from a periodic neighbor search at this
+      module's ``cutoff`` (e.g. ``mace.data.neighborhood.get_neighborhood``
+      with ``pbc``/``cell`` set) -- see ``build_xdm_atomic_data``. That
+      neighbor list is symmetric (directed both ways, with minimum-image
+      shifts), so ``_mirror_pair_mask`` keeps exactly one direction of each
+      physical pair before summing.
     """
 
     alpha_free: torch.Tensor
@@ -141,6 +176,22 @@ class XDMDispersionEnergy(torch.nn.Module):
         r = torch.linalg.norm(diff, dim=-1)  # [n_pairs]
         return idx_i, idx_j, r
 
+    def _periodic_pairs(
+        self, positions: torch.Tensor, edge_index: torch.Tensor, shifts: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pair-finding from a precomputed periodic neighbor list (minimum
+        image via explicit cell shifts). ``cutoff`` here must match (or be
+        tighter than) the cutoff used to build ``edge_index``, since the
+        caller -- not this method -- is responsible for the neighbor search
+        itself (see ``build_xdm_atomic_data``)."""
+        idx_i_all, idx_j_all = edge_index[0], edge_index[1]
+        keep = _mirror_pair_mask(idx_i_all, idx_j_all, shifts)
+        idx_i, idx_j = idx_i_all[keep], idx_j_all[keep]
+        diff = positions[idx_j] - positions[idx_i] + shifts[keep]  # [n_pairs, 3]
+        r = torch.linalg.norm(diff, dim=-1)  # [n_pairs]
+        within_cutoff = r < self.cutoff
+        return idx_i[within_cutoff], idx_j[within_cutoff], r[within_cutoff]
+
     def forward(
         self,
         positions: torch.Tensor,  # [n_nodes, 3], Angstrom
@@ -149,6 +200,8 @@ class XDMDispersionEnergy(torch.nn.Module):
         num_graphs: int,
         xdm_atomic: torch.Tensor,  # [n_nodes, 4] = (M1, M2, M3, Veff), atomic units
         return_components: bool = False,
+        edge_index: Optional[torch.Tensor] = None,  # [2, n_edges], periodic pairs
+        shifts: Optional[torch.Tensor] = None,  # [n_edges, 3], Angstrom
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         # [num_graphs] Hartree, or (if return_components) a dict with the
         # separate C6/C8/C10 terms alongside "total" -- e.g. to judge how much
@@ -162,11 +215,14 @@ class XDMDispersionEnergy(torch.nn.Module):
         v_free_atom = torch.matmul(node_attrs, self.v_free.to(dtype=node_attrs.dtype))
         alpha = veff * alpha_free_atom / v_free_atom  # [n_nodes]
 
-        n_nodes = positions.shape[0]
-        if n_nodes > self._DENSE_MAX_NODES:
-            idx_i, idx_j, r = self._sparse_pairs(positions, batch, num_graphs)
+        if edge_index is not None:
+            idx_i, idx_j, r = self._periodic_pairs(positions, edge_index, shifts)
         else:
-            idx_i, idx_j, r = self._dense_pairs(positions, batch)
+            n_nodes = positions.shape[0]
+            if n_nodes > self._DENSE_MAX_NODES:
+                idx_i, idx_j, r = self._sparse_pairs(positions, batch, num_graphs)
+            else:
+                idx_i, idx_j, r = self._dense_pairs(positions, batch)
 
         if idx_i.numel() == 0:
             zeros = torch.zeros(num_graphs, dtype=positions.dtype, device=positions.device)

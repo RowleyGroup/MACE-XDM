@@ -6,6 +6,7 @@ from scipy.spatial.transform import Rotation as R
 from mace.data import (
     build_xdm_atomic_data,
     default_mlxdm_2x_atomic_number_table,
+    get_neighborhood,
     mlxdm_2x_polarizability_reference,
 )
 from mace.modules import (
@@ -16,6 +17,7 @@ from mace.modules import (
     gate_dict,
     interaction_classes,
 )
+from mace.modules.xdm_dispersion import _mirror_pair_mask
 from mace.tools import AtomicNumberTable, atomic_numbers_to_indices, to_one_hot
 from mace.tools.torch_geometric.batch import Batch
 
@@ -309,3 +311,175 @@ def test_mace_xdm_dispersion_unsupported_element_raises():
         assert False, "expected ValueError"
     except ValueError as exc:
         assert "1" in str(exc) or "8" in str(exc)
+
+
+def test_mirror_pair_mask_keeps_exactly_one_direction_per_pair():
+    # Two atoms, two edges each direction (i!=j: 0->1 and 1->0, both shift 0)
+    # plus a self-image pair (i==j=0) with shifts +S and -S.
+    idx_i = torch.tensor([0, 1, 0, 0])
+    idx_j = torch.tensor([1, 0, 0, 0])
+    shifts = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]]
+    )
+    keep = _mirror_pair_mask(idx_i, idx_j, shifts)
+    # Exactly one of the i!=j mirror pair, and exactly one of the i==j mirror pair.
+    assert keep.tolist() == [True, False, True, False]
+
+
+def _cubic_lattice(a: float, reps: int, atomic_number: int):
+    frac = np.array(
+        [(i, j, k) for i in range(reps) for j in range(reps) for k in range(reps)],
+        dtype=float,
+    )
+    cell = np.eye(3) * a * reps
+    positions = frac * a
+    atomic_numbers = np.full(positions.shape[0], atomic_number, dtype=np.int64)
+    return atomic_numbers, positions, cell
+
+
+def test_xdm_dispersion_periodic_matches_dense_in_large_box():
+    """With a cell much larger than the dispersion cutoff, the periodic pair
+    list (minimum image, one real copy per atom pair) should give exactly the
+    same energy/forces as the finite, non-periodic dense-pairs path on the
+    same geometry -- periodicity should be invisible when no image is within
+    cutoff."""
+    z_table = default_mlxdm_2x_atomic_number_table()
+    ref = mlxdm_2x_polarizability_reference(z_table)
+    cutoff = 14.0
+    module = XDMDispersionEnergy(alpha_free=ref["alpha_free"], v_free=ref["v_free"], cutoff=cutoff)
+
+    atomic_numbers = [8, 1, 1]
+    positions_np = np.array([[0.0, -2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    node_attrs = _build_two_atom_graph(z_table, atomic_numbers, positions_np)
+    batch = torch.zeros(3, dtype=torch.long)
+    torch.manual_seed(0)
+    xdm_atomic = torch.rand(3, 4) * 5 + 1.0
+
+    positions = torch.tensor(positions_np, requires_grad=True)
+    e_dense = module(positions=positions, node_attrs=node_attrs, batch=batch, num_graphs=1, xdm_atomic=xdm_atomic)
+    e_dense.backward()
+    f_dense = -positions.grad.clone()
+
+    big_cell = np.eye(3) * 500.0  # far larger than `cutoff`
+    edge_index_np, shifts_np, _, _ = get_neighborhood(
+        positions=positions_np, cutoff=cutoff, pbc=(True, True, True), cell=big_cell
+    )
+    edge_index = torch.tensor(edge_index_np, dtype=torch.long)
+    shifts = torch.tensor(shifts_np)
+
+    positions2 = torch.tensor(positions_np, requires_grad=True)
+    e_periodic = module(
+        positions=positions2, node_attrs=node_attrs, batch=batch, num_graphs=1,
+        xdm_atomic=xdm_atomic, edge_index=edge_index, shifts=shifts,
+    )
+    e_periodic.backward()
+    f_periodic = -positions2.grad.clone()
+
+    assert torch.allclose(e_dense, e_periodic, rtol=1e-10)
+    assert torch.allclose(f_dense, f_periodic, atol=1e-10)
+
+
+def test_xdm_dispersion_periodic_self_image_pair():
+    """A single atom per cubic cell, with the cutoff larger than the box: the
+    atom interacts with its own periodic images along each axis. The
+    self-image mirror-pair dedup (`_mirror_pair_mask`'s i==j branch) must
+    keep exactly one of each +-S pair, so energy should match a hand count of
+    the 6 nearest-image pairs (one real atom, image at +-a along x/y/z) at
+    distance `a`, each counted once."""
+    z_table = AtomicNumberTable([1])
+    ref = mlxdm_2x_polarizability_reference(z_table)
+    a = 3.0
+    cutoff = a + 0.5  # enlarges beyond one lattice spacing, but below 2a
+    module = XDMDispersionEnergy(alpha_free=ref["alpha_free"], v_free=ref["v_free"], cutoff=cutoff)
+
+    positions_np = np.array([[0.0, 0.0, 0.0]])
+    cell = np.eye(3) * a
+    node_attrs = _build_two_atom_graph(z_table, [1], positions_np)
+    batch = torch.zeros(1, dtype=torch.long)
+    xdm_atomic = torch.tensor([[2.0, 10.0, 100.0, 6.0]])
+
+    edge_index_np, shifts_np, _, _ = get_neighborhood(
+        positions=positions_np, cutoff=cutoff, pbc=(True, True, True), cell=cell.copy()
+    )
+    # 6 directed neighbor-image edges expected (+-x, +-y, +-z), each the
+    # single atom interacting with itself; mirror-pair dedup should keep 3.
+    assert edge_index_np.shape[1] == 6
+
+    positions = torch.tensor(positions_np, requires_grad=True)
+    edge_index = torch.tensor(edge_index_np, dtype=torch.long)
+    shifts = torch.tensor(shifts_np)
+    e = module(
+        positions=positions, node_attrs=node_attrs, batch=batch, num_graphs=1,
+        xdm_atomic=xdm_atomic, edge_index=edge_index, shifts=shifts,
+    )
+
+    idx_i, idx_j, r = module._periodic_pairs(positions, edge_index, shifts)
+    assert idx_i.numel() == 3
+    assert torch.allclose(r, torch.full((3,), a, dtype=r.dtype), atol=1e-10)
+    assert e.item() < 0.0  # attractive dispersion, nonzero
+
+
+def test_mace_xdm_dispersion_combined_periodic_stress_matches_finite_difference():
+    """Stress for the full combined potential (short-range + XDM moments +
+    periodic dispersion sum) under a cubic cell, validated by directly
+    rebuilding the AtomicData graph at manually strained positions/cell
+    (same connectivity, no autograd machinery reused) and comparing the
+    resulting energy difference to the analytic stress -- an independent
+    check of `get_symmetric_displacement`'s strain trick threaded through
+    all three energy contributions."""
+    xdm_z_table = default_mlxdm_2x_atomic_number_table()
+    xdm_model = _build_xdm_model(xdm_z_table)
+    sr_z_table = AtomicNumberTable([8, 1, 6])
+    sr_model = _build_short_range_model(sr_z_table, atomic_energies=[-75.0, -0.5, -37.8])
+    disp_ref = mlxdm_2x_polarizability_reference(xdm_z_table)
+    disp_module = XDMDispersionEnergy(
+        alpha_free=disp_ref["alpha_free"], v_free=disp_ref["v_free"], cutoff=6.0
+    )
+    combined = MACEXDMDispersion(
+        short_range_model=sr_model, xdm_model=xdm_model, dispersion_energy=disp_module
+    )
+
+    atomic_numbers, positions, cell = _cubic_lattice(a=3.2, reps=2, atomic_number=8)
+
+    def build_data(positions_np, cell_np):
+        graph = build_xdm_atomic_data(
+            atomic_numbers, positions_np, np.zeros((len(atomic_numbers), 4)),
+            xdm_z_table, cutoff=5.0, pbc=(True, True, True), cell=cell_np,
+            dispersion_cutoff=6.0,
+        )
+        return Batch.from_data_list([graph]).to_dict()
+
+    data = build_data(positions, cell)
+    out = combined(data, training=False, compute_force=True, compute_stress=True)
+    assert out["stress"].shape == (1, 3, 3)
+    volume = float(np.linalg.det(cell))
+
+    eps = 1e-4
+    for m, n in [(0, 0), (1, 1), (2, 2), (0, 1)]:
+        # Perturb along the *symmetric* strain direction (m,n)+(n,m), matching
+        # how get_symmetric_displacement always symmetrizes its displacement
+        # before applying it to positions/cell -- for m == n this is just the
+        # diagonal entry; for m != n it's a pure shear split evenly between
+        # the two off-diagonal entries.
+        delta = np.zeros((3, 3))
+        if m == n:
+            delta[m, n] = eps
+        else:
+            delta[m, n] = eps / 2.0
+            delta[n, m] = eps / 2.0
+        strain_plus = np.eye(3) + delta
+        strain_minus = np.eye(3) - delta
+
+        pos_plus = positions @ strain_plus
+        cell_plus = cell @ strain_plus
+        pos_minus = positions @ strain_minus
+        cell_minus = cell @ strain_minus
+
+        e_plus = combined(build_data(pos_plus, cell_plus), training=False, compute_force=False)["energy"]
+        e_minus = combined(build_data(pos_minus, cell_minus), training=False, compute_force=False)["energy"]
+
+        numeric_dE_deps = (e_plus - e_minus).item() / (2 * eps)
+        analytic_dE_deps = volume * out["stress"][0, m, n].item()
+        assert abs(numeric_dE_deps - analytic_dE_deps) < 1e-3 * max(1.0, abs(numeric_dE_deps)), (
+            m, n, numeric_dE_deps, analytic_dE_deps
+        )

@@ -8,6 +8,7 @@ from typing import Optional
 import numpy as np
 import torch
 from ase.calculators.calculator import Calculator, all_changes
+from ase.stress import full_3x3_to_voigt_6_stress
 
 from mace.calculators.mace import get_model_dtype
 from mace.data import build_xdm_atomic_data, mlxdm_2x_polarizability_reference
@@ -27,12 +28,22 @@ class MACEXDMDispersionCalculator(Calculator):
     both are handled automatically. Builds the dispersion-energy module from
     MLXDM's fixed reference constants by default (override with
     ``alpha_free``/``v_free`` for a different element set), and exposes the
-    combination as a normal ASE calculator. Finite molecules only (no
-    PBC/stress support, since the dispersion sum currently uses a dense
-    non-periodic pairwise distance matrix -- see ``XDMDispersionEnergy``).
+    combination as a normal ASE calculator.
+
+    Supports both finite molecules and periodic structures. For a periodic
+    ``atoms`` (``atoms.pbc.any()``), a second neighbor list is built at
+    ``dispersion_cutoff`` (typically well beyond the short-range/XDM models'
+    own message-passing cutoff) using minimum-image shifts, and requesting
+    ``"stress"`` computes the full virial/stress via the standard MACE
+    symmetric-strain trick, covering all three energy contributions
+    (short-range, XDM moments, dispersion pair sum) -- see
+    ``mace.modules.xdm_combined.MACEXDMDispersion``. Only orthorhombic (and
+    in particular cubic) cells have been validated for MD use here; a
+    general triclinic cell is accepted by the underlying neighbor search but
+    is not exercised by this project's own tests/GPU MD engine.
     """
 
-    implemented_properties = ["energy", "free_energy", "forces"]
+    implemented_properties = ["energy", "free_energy", "forces", "stress"]
 
     def __init__(
         self,
@@ -80,9 +91,21 @@ class MACEXDMDispersionCalculator(Calculator):
 
         self.z_table = xdm_z_table
         self.r_max = r_max if r_max is not None else float(xdm_model.r_max.item())
+        self.dispersion_cutoff = dispersion_cutoff
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         Calculator.calculate(self, atoms)
+        if properties is None:
+            properties = ["energy"]
+        compute_stress = "stress" in properties
+
+        is_periodic = bool(atoms.pbc.any())
+        pbc = tuple(bool(p) for p in atoms.pbc) if is_periodic else None
+        cell = np.array(atoms.get_cell()) if is_periodic else None
+        if compute_stress and not is_periodic:
+            raise ValueError(
+                "stress is undefined for a non-periodic (pbc all False) structure."
+            )
 
         targets = np.zeros((len(atoms), 4))
         with torch_tools.default_dtype(self.default_dtype):
@@ -92,11 +115,16 @@ class MACEXDMDispersionCalculator(Calculator):
                 xdm_targets=targets,
                 z_table=self.z_table,
                 cutoff=self.r_max,
+                pbc=pbc,
+                cell=cell,
+                dispersion_cutoff=self.dispersion_cutoff if is_periodic else None,
             )
             batch = Batch.from_data_list([graph]).to(self.device)
             data = batch.to_dict()
 
-            out = self.model(data, training=False, compute_force=True)
+            out = self.model(
+                data, training=False, compute_force=True, compute_stress=compute_stress
+            )
 
         energy = float(out["energy"].detach().cpu().numpy()[0])
         forces = out["forces"].detach().cpu().numpy()
@@ -106,3 +134,6 @@ class MACEXDMDispersionCalculator(Calculator):
             "free_energy": energy,
             "forces": forces,
         }
+        if compute_stress:
+            stress = out["stress"].detach().cpu().numpy()[0]
+            self.results["stress"] = full_3x3_to_voigt_6_stress(stress)

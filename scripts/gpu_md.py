@@ -1,24 +1,31 @@
 ###########################################################################################
-# GPU-resident geometry minimization and velocity-Verlet/Langevin MD for MACE
-# models -- including the MACEXDMDispersion combined potential (short-range
-# MACE-PBE0 energy + MACE-XDM dispersion correction).
+# GPU-resident geometry minimization and velocity-Verlet/Langevin/NPT-Berendsen
+# MD for MACE models -- including the MACEXDMDispersion combined potential
+# (short-range MACE-PBE0 energy + MACE-XDM dispersion correction).
 #
 # Runs directly against a loaded `torch.nn.Module` -- no ASE `Atoms`,
 # `Calculator` or `Dynamics` classes are used anywhere in this file. Atomic
-# positions, velocities, forces and the neighbor list all live as `torch`
-# tensors on the target device (CPU or CUDA) for the whole trajectory; the
-# only place we ever touch the CPU is the periodic neighbor-list rebuild
-# (which needs numpy for `matscipy`, the same backend MACE's own ASE
-# calculator uses under the hood) and the occasional logging line.
+# positions, velocities, forces, cell and the neighbor list(s) all live as
+# `torch` tensors on the target device (CPU or CUDA) for the whole
+# trajectory; the only place we ever touch the CPU is the periodic
+# neighbor-list rebuild (which needs numpy for `matscipy`, the same backend
+# MACE's own ASE calculator uses under the hood) and the occasional logging
+# line.
 #
 # This is a straight port of the same-named script in ACEsuit/mace's
 # `scripts/gpu_md.py`, extended so `System` also accepts a `MACEXDMDispersion`
-# module (see `mace.modules.xdm_combined`) in place of a plain MACE model --
-# the only two differences that requires are (1) `node_attrs` must be built
-# from the XDM sub-model's element table, since `MACEXDMDispersion.forward`
-# re-derives the short-range model's own one-hot encoding internally, and (2)
-# its `forward` takes no `compute_stress` argument (XDM's dispersion sum is a
-# dense non-periodic pairwise calculation -- finite molecules only).
+# module (see `mace.modules.xdm_combined`) in place of a plain MACE model.
+# That requires `node_attrs` to be built from the XDM sub-model's element
+# table, since `MACEXDMDispersion.forward` re-derives the short-range model's
+# own one-hot encoding internally; it also requires a second, larger-cutoff
+# neighbor list (`System._disp_edge_index`/`_disp_shifts`) for the dispersion
+# sum under periodic boundary conditions, since XDM's dispersion range (e.g.
+# 14 A) usually exceeds the short-range/XDM models' own message-passing
+# cutoff -- see `build_xdm_atomic_data`/`XDMDispersionEnergy` for the
+# periodic pair-finding this feeds. Stress/virial (`compute_stress=True`)
+# works for both plain MACE models and the combined potential, for any
+# periodic (`pbc`) structure; `npt_berendsen` below additionally requires a
+# cubic (orthorhombic-diagonal) cell.
 #
 # Usage:
 #   python scripts/gpu_md.py --model mace-pbe0_0_s2.model --device cuda
@@ -55,6 +62,9 @@ ACC_FACTOR = (_EV_J / _ANGSTROM_M / _AMU_KG) * (_FS_S**2) / _ANGSTROM_M
 # E_kin [eV] = 0.5 * KE_FACTOR * sum(m [amu] * v [Angstrom/fs]^2)
 KE_FACTOR = (_AMU_KG * _ANGSTROM_M**2 / _FS_S**2) / _EV_J
 KB_EV = 8.617333262e-5  # Boltzmann constant, eV / K
+_BAR_PA = 1.0e5  # Pa per bar
+# P [eV/Angstrom^3] = BAR_TO_EV_A3 * P [bar]
+BAR_TO_EV_A3 = _BAR_PA * _ANGSTROM_M**3 / _EV_J
 
 # Standard atomic weights, indexed by atomic number Z (index 0 unused).
 ATOMIC_MASSES = [0.0] + [
@@ -150,9 +160,12 @@ class System:
     when present, `node_attrs`/`r_max` are taken from that sub-model's own
     element table (`MACEXDMDispersion.forward` re-derives the short-range
     model's one-hot encoding internally, and expects the top-level
-    `node_attrs` to be keyed to the XDM sub-model's table), and
-    `compute_stress` is unsupported (XDM's dispersion sum is a dense,
-    non-periodic pairwise calculation -- finite molecules only).
+    `node_attrs` to be keyed to the XDM sub-model's table). Under PBC
+    (`any(pbc)`), a second periodic neighbor list is also built at
+    `dispersion_cutoff + skin`, feeding the dispersion sum's own (longer-
+    range) minimum-image pairs. `compute_stress` (`energy_forces`) works for
+    both plain and combined models, but requires a periodic cell -- it is
+    undefined (and raises) for a finite, non-periodic structure.
     """
 
     def __init__(
@@ -171,6 +184,9 @@ class System:
         self.is_combined = hasattr(model, "xdm_model")
         z_source = self.model.xdm_model if self.is_combined else self.model
         self.r_max = float(z_source.r_max.item())
+        self.dispersion_cutoff = (
+            float(self.model.dispersion_energy.cutoff.item()) if self.is_combined else None
+        )
         self.skin = skin
         self.pbc = tuple(bool(p) for p in pbc)
 
@@ -205,13 +221,18 @@ class System:
         self._edge_index: Optional[torch.Tensor] = None
         self._shifts: Optional[torch.Tensor] = None
         self._unit_shifts: Optional[torch.Tensor] = None
+        self._disp_edge_index: Optional[torch.Tensor] = None
+        self._disp_shifts: Optional[torch.Tensor] = None
+        self._disp_unit_shifts: Optional[torch.Tensor] = None
         self._ref_positions: Optional[torch.Tensor] = None
         self.rebuild_neighbors()
 
     def rebuild_neighbors(self) -> None:
-        """Recompute the neighbor list (cutoff = r_max + skin) on CPU via
-        matscipy and upload it back to `device`. This is the only point in
-        the whole minimize/MD loop that syncs GPU -> CPU."""
+        """Recompute the neighbor list(s) (cutoff = r_max + skin, and --
+        for the combined macepbe0+macexdm potential -- a second one at
+        dispersion_cutoff + skin) on CPU via matscipy and upload them back
+        to `device`. This is the only point in the whole minimize/MD loop
+        that syncs GPU -> CPU."""
         pos_np = self.positions.detach().cpu().numpy()
         cell_np = self.cell.detach().cpu().numpy()
         edge_index, shifts, unit_shifts, _ = get_neighborhood(
@@ -225,6 +246,24 @@ class System:
         self._unit_shifts = torch.tensor(
             unit_shifts, dtype=torch.float64, device=self.device
         )
+
+        if self.is_combined and any(self.pbc):
+            disp_edge_index, disp_shifts, disp_unit_shifts, _ = get_neighborhood(
+                positions=pos_np,
+                cutoff=self.dispersion_cutoff + self.skin,
+                pbc=self.pbc,
+                cell=cell_np.copy(),
+            )
+            self._disp_edge_index = torch.tensor(
+                disp_edge_index, dtype=torch.long, device=self.device
+            )
+            self._disp_shifts = torch.tensor(
+                disp_shifts, dtype=torch.float64, device=self.device
+            )
+            self._disp_unit_shifts = torch.tensor(
+                disp_unit_shifts, dtype=torch.float64, device=self.device
+            )
+
         self._ref_positions = self.positions.clone()
 
     def maybe_rebuild_neighbors(self) -> bool:
@@ -241,6 +280,11 @@ class System:
         """Evaluate the model at the current positions. Returns
         (energy [eV], forces [n_atoms, 3] in eV/Angstrom, stress or None),
         all as float64 tensors detached from the autograd graph."""
+        if compute_stress and not any(self.pbc):
+            raise ValueError(
+                "compute_stress requires a periodic cell (pbc all False here); "
+                "stress/virial is undefined for a finite, non-periodic system."
+            )
         positions = self.positions.detach().clone().to(self.model_dtype)
         cell = self.cell.detach().clone().to(self.model_dtype).unsqueeze(0)
         data = {
@@ -254,22 +298,21 @@ class System:
             "ptr": self.ptr,
             "head": self.head,
         }
-        if self.is_combined:
-            if compute_stress:
-                raise ValueError(
-                    "MACEXDMDispersion combined potential does not support "
-                    "stress (finite molecules only)."
-                )
-            out = self.model(data, training=False, compute_force=True)
-            stress = None
-        else:
-            out = self.model(
-                data,
-                training=False,
-                compute_force=True,
-                compute_stress=compute_stress,
-            )
-            stress = out["stress"].detach().to(torch.float64) if compute_stress and out["stress"] is not None else None
+        if self.is_combined and self._disp_edge_index is not None:
+            data["disp_edge_index"] = self._disp_edge_index
+            data["disp_shifts"] = self._disp_shifts.to(self.model_dtype)
+            data["disp_unit_shifts"] = self._disp_unit_shifts.to(self.model_dtype)
+        out = self.model(
+            data,
+            training=False,
+            compute_force=True,
+            compute_stress=compute_stress,
+        )
+        stress = (
+            out["stress"].detach().to(torch.float64)
+            if compute_stress and out.get("stress") is not None
+            else None
+        )
         energy = float(out["energy"].detach().item())
         forces = out["forces"].detach().to(torch.float64)
         return energy, forces, stress
@@ -283,6 +326,20 @@ class System:
     def temperature(self) -> float:
         ndof = max(3 * self.n_atoms - 3, 1)
         return 2.0 * self.kinetic_energy() / (ndof * KB_EV)
+
+    def volume(self) -> float:
+        return float(torch.linalg.det(self.cell).abs().item())
+
+    def pressure(self, stress: torch.Tensor) -> float:
+        """Instantaneous scalar pressure [eV/Angstrom^3] from the model's
+        configurational stress (``stress`` convention: sigma = (1/V) dE/d(strain),
+        unnegated -- see ``mace.modules.utils.compute_forces_virials``) plus the
+        ideal-gas kinetic contribution, i.e. the standard virial-theorem
+        pressure P = 2*E_kin/(3V) - trace(stress)/3."""
+        volume = self.volume()
+        configurational = -float(torch.diagonal(stress.view(3, 3)).sum().item()) / 3.0
+        kinetic = 2.0 * self.kinetic_energy() / (3.0 * volume)
+        return kinetic + configurational
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +513,133 @@ def langevin(
 
         system.maybe_rebuild_neighbors()
         energy, forces, _ = system.energy_forces()
+        accel = system.accelerations(forces)
+
+        system.velocities = (
+            system.velocities + c1 * accel - c2 * system.velocities + rnd_vel
+        )
+
+
+# ---------------------------------------------------------------------------
+# Isotropic Berendsen barostat (Berendsen et al., J. Chem. Phys. 81, 3684
+# (1984)) layered on top of the same Langevin thermostat step as `langevin`
+# above, restricted to cubic (orthorhombic-diagonal) cells -- the common
+# "weak coupling" NPT recipe (e.g. GROMACS' `berendsen` barostat): at each
+# step, after the usual Langevin position/velocity update, the box edge
+# length and all positions are rescaled by a single isotropic factor `mu`
+# computed from the instantaneous deviation of the virial-theorem pressure
+# from the target.
+#
+# This is deliberately the *weak-coupling* barostat, not an extended-
+# Lagrangian one (Parrinello-Rahman/Martyna-Tobias-Klein): it does not add a
+# barostat degree of freedom with its own equation of motion, so it does not
+# sample the exact NPT ensemble (no conserved quantity, and fluctuations are
+# damped rather than physical) -- but it drives the box to the correct
+# average density with a single extra parameter (`compressibility_bar`) and
+# is unconditionally stable, which is the usual tradeoff made for
+# equilibration/production MD where exact NPT fluctuation statistics aren't
+# needed. Swap in an MTK-style barostat if that matters for a given study.
+# ---------------------------------------------------------------------------
+def npt_berendsen(
+    system: System,
+    dt_fs: float,
+    n_steps: int,
+    temperature_K: float,
+    friction: float,
+    pressure_bar: float,
+    compressibility_bar: float = 4.57e-5,
+    taup_fs: float = 1000.0,
+    fixcm: bool = True,
+    seed: Optional[int] = None,
+    callback: Optional[Callable[[int, float, float, float, float, float], None]] = None,
+) -> None:
+    """Langevin (NVT) thermostat + isotropic Berendsen barostat (NPT), cubic
+    cells only.
+
+    `pressure_bar` is the target pressure in bar. `compressibility_bar` is
+    the system's isothermal compressibility in 1/bar -- the default
+    (4.57e-5/bar) is liquid water's at room temperature (the usual GROMACS
+    default for aqueous systems); a solid or a very different liquid should
+    pass its own value, since too large a mismatch makes the box
+    over/under-correct and oscillate. `taup_fs` is the barostat relaxation
+    time in fs (larger = gentler coupling, slower convergence to the target
+    pressure); `friction`/`temperature_K` are the Langevin thermostat's own
+    parameters, with the same meaning as in `langevin`.
+
+    The callback, if given, is called once per step as
+    ``callback(step, e_pot, e_kin, temperature, pressure_bar, volume)``.
+    """
+    if not all(system.pbc):
+        raise ValueError("npt_berendsen requires a fully periodic system (pbc=(True, True, True)).")
+    cell_np = system.cell.detach().cpu().numpy()
+    if not np.allclose(cell_np, np.diag(np.diagonal(cell_np))):
+        raise ValueError(
+            "npt_berendsen only supports cubic/orthorhombic (diagonal) cells; "
+            "got a non-diagonal cell matrix."
+        )
+
+    gen = torch.Generator(device="cpu")
+    if seed is not None:
+        gen.manual_seed(seed)
+
+    masses = system.masses.unsqueeze(-1)
+    temp = KB_EV * temperature_K
+    sigma = torch.sqrt(2.0 * friction * temp / (masses * KE_FACTOR))
+
+    c1 = dt_fs / 2.0 - dt_fs**2 * friction / 8.0
+    c2 = dt_fs * friction / 2.0 - dt_fs**2 * friction**2 / 8.0
+    c3 = np.sqrt(dt_fs) * sigma / 2.0 - dt_fs**1.5 * friction * sigma / 8.0
+    c5 = dt_fs**1.5 * sigma / (2.0 * np.sqrt(3.0))
+    c4 = friction / 2.0 * c5
+
+    def random_kicks() -> Tuple[torch.Tensor, torch.Tensor]:
+        xi = torch.randn((system.n_atoms, 3), generator=gen).to(system.device)
+        eta = torch.randn((system.n_atoms, 3), generator=gen).to(system.device)
+        rnd_pos = c5 * eta
+        rnd_vel = c3 * xi - c4 * eta
+        if fixcm and system.n_atoms > 1:
+            factor = (system.n_atoms / (system.n_atoms - 1.0)) ** 0.5
+            rnd_pos = rnd_pos - rnd_pos.sum(dim=0) / system.n_atoms
+            rnd_vel = rnd_vel - (rnd_vel * masses).sum(dim=0) / (masses * system.n_atoms)
+            rnd_pos = rnd_pos * factor
+            rnd_vel = rnd_vel * factor
+        return rnd_pos, rnd_vel
+
+    pressure_target = pressure_bar * BAR_TO_EV_A3
+    compressibility = compressibility_bar / BAR_TO_EV_A3  # now 1/(eV/Angstrom^3)
+
+    energy, forces, stress = system.energy_forces(compute_stress=True)
+    for step in range(n_steps):
+        pressure_now = system.pressure(stress)
+        if callback is not None:
+            e_kin = system.kinetic_energy()
+            callback(
+                step, energy, e_kin, system.temperature(),
+                pressure_now / BAR_TO_EV_A3, system.volume(),
+            )
+
+        rnd_pos, rnd_vel = random_kicks()
+
+        accel = system.accelerations(forces)
+        system.velocities = (
+            system.velocities + c1 * accel - c2 * system.velocities + rnd_vel
+        )
+
+        x = system.positions.clone()
+        system.positions = x + dt_fs * system.velocities + rnd_pos
+        system.velocities = (system.positions - x - rnd_pos) / dt_fs
+
+        # Berendsen barostat: isotropic cell/position rescaling toward the
+        # target pressure. Velocities are left unscaled (as in ASE's
+        # NPTBerendsen), since this is a weak, O(dt/tau_p) perturbation.
+        mu = (
+            1.0 - (dt_fs / taup_fs) * compressibility * (pressure_target - pressure_now)
+        ) ** (1.0 / 3.0)
+        system.cell = system.cell * mu
+        system.positions = system.positions * mu
+
+        system.maybe_rebuild_neighbors()
+        energy, forces, stress = system.energy_forces(compute_stress=True)
         accel = system.accelerations(forces)
 
         system.velocities = (

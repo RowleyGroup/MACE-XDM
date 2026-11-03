@@ -1622,8 +1622,37 @@ class AtomicXDMMACE(torch.nn.Module):
         self,
         data: Dict[str, torch.Tensor],
         training: bool = False,  # pylint: disable=W0613
+        compute_displacement: bool = False,
+        displacement: Optional[torch.Tensor] = None,
     ) -> Dict[str, Optional[torch.Tensor]]:
-        # Embeddings
+        # Embeddings. ``compute_displacement``/``displacement`` apply the same
+        # symmetric-strain trick the base MACE energy models use for stress:
+        # when set, ``data["positions"]``/``data["shifts"]`` are first
+        # replaced by a strain-differentiable copy, so that M1/M2/M3/Veff --
+        # and anything computed from them downstream, e.g. the dispersion
+        # energy -- pick up a dependence on cell strain and therefore
+        # contribute correctly to the total virial/stress. This model has no
+        # energy of its own, so unlike the base MACE models it does not call
+        # ``get_outputs`` itself; it just returns the ``displacement`` tensor
+        # used, so a caller computing a *combined* energy (e.g.
+        # ``MACEXDMDispersion``) can differentiate through both this model
+        # and its own pairwise terms by the same shared tensor.
+        num_graphs = int(data["ptr"].numel() - 1)
+        if compute_displacement:
+            (
+                data["positions"],
+                data["shifts"],
+                displacement,
+            ) = get_symmetric_displacement(
+                positions=data["positions"],
+                unit_shifts=data["unit_shifts"],
+                cell=data["cell"],
+                edge_index=data["edge_index"],
+                num_graphs=num_graphs,
+                batch=data["batch"],
+                displacement=displacement,
+            )
+
         node_feats = self.node_embedding(data["node_attrs"])
         vectors, lengths = get_edge_vectors_and_lengths(
             positions=data["positions"],
@@ -1673,4 +1702,6 @@ class AtomicXDMMACE(torch.nn.Module):
         return {
             "xdm_standardized": xdm_standardized,
             "xdm_atomic": xdm_atomic,
+            "positions": data["positions"],
+            "displacement": displacement,
         }

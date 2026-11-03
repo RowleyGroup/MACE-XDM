@@ -4,6 +4,7 @@
 ###########################################################################################
 
 import logging
+from copy import deepcopy
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import h5py
@@ -83,26 +84,67 @@ def build_xdm_atomic_data(
     xdm_targets: np.ndarray,
     z_table: AtomicNumberTable,
     cutoff: float,
+    pbc: Optional[Tuple[bool, bool, bool]] = None,
+    cell: Optional[np.ndarray] = None,
+    dispersion_cutoff: Optional[float] = None,
 ) -> AtomicData:
-    """Build an AtomicData graph for a single molecule with per-atom XDM targets.
+    """Build an AtomicData graph for a single structure with per-atom XDM targets.
 
     xdm_targets: [n_atoms, n_properties] array, e.g. columns (M1, M2, M3, Veff).
+
+    ``pbc``/``cell`` are passed straight through to the neighbor search
+    (``mace.data.neighborhood.get_neighborhood``), which already supports any
+    3x3 cell; leaving both at their default (``None``) reproduces the
+    original finite-molecule behaviour exactly (a large non-periodic padding
+    cell). A cubic MD cell is simply ``cell = box_length * np.eye(3)`` with
+    ``pbc = (True, True, True)``.
+
+    ``dispersion_cutoff``, when given, additionally builds a second periodic
+    neighbor list at that (typically larger) cutoff and attaches it as the
+    extra ``disp_edge_index``/``disp_shifts``/``disp_unit_shifts`` fields --
+    the periodic pair list ``XDMDispersionEnergy``/``MACEXDMDispersion``
+    need, since the dispersion sum's range (e.g. 14 A) is usually well beyond
+    the short-range model's/XDM model's own message-passing cutoff.
     """
-    edge_index, shifts, unit_shifts, cell = get_neighborhood(
-        positions=positions, cutoff=cutoff
+    # The *physical* cell (zeros for a non-periodic structure), captured
+    # before any call to get_neighborhood -- which, for non-periodic
+    # directions, mutates its own `cell` argument in place (a large padding
+    # box) -- so strain/stress (get_symmetric_displacement, volume) see the
+    # true cell, and so the two get_neighborhood calls below don't clobber
+    # each other's padding through a shared array reference.
+    physical_cell = (
+        np.array(cell, dtype=np.float64) if cell is not None else np.zeros((3, 3))
+    )
+
+    edge_index, shifts, unit_shifts, _ = get_neighborhood(
+        positions=positions, cutoff=cutoff, pbc=pbc, cell=deepcopy(cell)
     )
     indices = atomic_numbers_to_indices(atomic_numbers, z_table=z_table)
     node_attrs = to_one_hot(
         torch.tensor(indices, dtype=torch.long).unsqueeze(-1),
         num_classes=len(z_table),
     )
+
+    extra_data: Dict[str, torch.Tensor] = {}
+    if dispersion_cutoff is not None:
+        disp_edge_index, disp_shifts, disp_unit_shifts, _ = get_neighborhood(
+            positions=positions, cutoff=dispersion_cutoff, pbc=pbc, cell=deepcopy(cell)
+        )
+        extra_data["disp_edge_index"] = torch.tensor(disp_edge_index, dtype=torch.long)
+        extra_data["disp_shifts"] = torch.tensor(
+            disp_shifts, dtype=torch.get_default_dtype()
+        )
+        extra_data["disp_unit_shifts"] = torch.tensor(
+            disp_unit_shifts, dtype=torch.get_default_dtype()
+        )
+
     return AtomicData(
         edge_index=torch.tensor(edge_index, dtype=torch.long),
         node_attrs=node_attrs,
         positions=torch.tensor(positions, dtype=torch.get_default_dtype()),
         shifts=torch.tensor(shifts, dtype=torch.get_default_dtype()),
         unit_shifts=torch.tensor(unit_shifts, dtype=torch.get_default_dtype()),
-        cell=torch.tensor(cell, dtype=torch.get_default_dtype()),
+        cell=torch.tensor(physical_cell, dtype=torch.get_default_dtype()),
         weight=torch.tensor(1.0, dtype=torch.get_default_dtype()),
         head=None,
         energy_weight=None,
@@ -121,6 +163,7 @@ def build_xdm_atomic_data(
         polarizability=None,
         elec_temp=None,
         xdm_targets=torch.tensor(xdm_targets, dtype=torch.get_default_dtype()),
+        **extra_data,
     )
 
 

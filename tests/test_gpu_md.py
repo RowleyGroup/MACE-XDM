@@ -1,6 +1,7 @@
-"""Tests for the ASE-free GPU minimization / velocity-Verlet / Langevin MD
-helpers in scripts/gpu_md.py. Uses a small randomly-initialized MACE model
-(no foundation-model checkpoint needed) so the suite stays fast."""
+"""Tests for the ASE-free GPU minimization / velocity-Verlet / Langevin /
+NPT-Berendsen MD helpers in scripts/gpu_md.py. Uses small randomly-initialized
+MACE/AtomicXDMMACE models (no foundation-model checkpoint needed) so the
+suite stays fast."""
 
 import numpy as np
 import pytest
@@ -9,11 +10,13 @@ import torch.nn.functional
 from e3nn import o3
 
 from mace import modules, tools
+from mace.data import default_mlxdm_2x_atomic_number_table, mlxdm_2x_polarizability_reference
 from scripts.gpu_md import (
     System,
     init_maxwell_boltzmann,
     langevin,
     minimize_fire,
+    npt_berendsen,
     read_xyz,
     velocity_verlet,
 )
@@ -62,6 +65,65 @@ def water_geometry():
         ]
     )
     return atomic_numbers, positions
+
+
+@pytest.fixture(name="tiny_combined_model")
+def tiny_combined_model_fixture():
+    """A small randomly-weighted macepbe0+macexdm combined potential, for
+    exercising System's periodic/dispersion/stress codepaths without a real
+    trained checkpoint."""
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        xdm_z_table = default_mlxdm_2x_atomic_number_table()
+        n_elements = len(xdm_z_table)
+        rng = np.random.RandomState(0)
+        xdm_model = modules.AtomicXDMMACE(
+            r_max=4.0,
+            num_bessel=6,
+            num_polynomial_cutoff=5,
+            max_ell=2,
+            interaction_cls=modules.interaction_classes["RealAgnosticResidualInteractionBlock"],
+            interaction_cls_first=modules.interaction_classes["RealAgnosticInteractionBlock"],
+            num_interactions=2,
+            num_elements=n_elements,
+            hidden_irreps=o3.Irreps("8x0e + 8x1o"),
+            MLP_irreps=o3.Irreps("8x0e"),
+            avg_num_neighbors=5.0,
+            atomic_numbers=xdm_z_table.zs,
+            correlation=2,
+            gate=modules.gate_dict["silu"],
+            element_means=rng.rand(n_elements, 4) + 1.0,
+            element_stds=rng.rand(n_elements, 4) * 0.1 + 0.1,
+            num_xdm_targets=4,
+        )
+        sr_model = modules.MACE(
+            r_max=4.0,
+            num_bessel=6,
+            num_polynomial_cutoff=5,
+            max_ell=2,
+            interaction_cls=modules.interaction_classes["RealAgnosticResidualInteractionBlock"],
+            interaction_cls_first=modules.interaction_classes["RealAgnosticInteractionBlock"],
+            num_interactions=2,
+            num_elements=n_elements,
+            hidden_irreps=o3.Irreps("8x0e + 8x1o"),
+            MLP_irreps=o3.Irreps("8x0e"),
+            atomic_energies=np.full(n_elements, -1.0),
+            avg_num_neighbors=5.0,
+            atomic_numbers=xdm_z_table.zs,
+            correlation=2,
+            gate=torch.nn.functional.silu,
+        )
+        disp_ref = mlxdm_2x_polarizability_reference(xdm_z_table)
+        dispersion_energy = modules.XDMDispersionEnergy(
+            alpha_free=disp_ref["alpha_free"], v_free=disp_ref["v_free"], cutoff=6.0
+        )
+        model = modules.MACEXDMDispersion(
+            short_range_model=sr_model, xdm_model=xdm_model, dispersion_energy=dispersion_energy
+        )
+        yield model.eval()
+    finally:
+        torch.set_default_dtype(old_dtype)
 
 
 def oxygen_box():
@@ -266,3 +328,122 @@ def test_read_xyz_non_periodic(tmp_path):
     np.testing.assert_array_equal(atomic_numbers, [1])
     np.testing.assert_allclose(positions, [[0.0, 0.0, 0.0]])
     assert cell is None
+
+
+def test_combined_model_periodic_energy_forces_finite(tiny_combined_model):
+    atomic_numbers, positions, cell = oxygen_box()
+    system = System(
+        tiny_combined_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu"
+    )
+    assert system._disp_edge_index is not None
+    energy, forces, stress = system.energy_forces(compute_stress=True)
+    assert np.isfinite(energy)
+    assert torch.isfinite(forces).all()
+    assert stress is not None and stress.shape == (1, 3, 3)
+
+
+def test_combined_model_stress_requires_pbc(tiny_combined_model):
+    atomic_numbers, positions = water_geometry()
+    system = System(
+        tiny_combined_model, atomic_numbers, positions, pbc=(False, False, False), device="cpu"
+    )
+    assert system._disp_edge_index is None
+    with pytest.raises(ValueError):
+        system.energy_forces(compute_stress=True)
+    # Forces-only (no stress) must still work for a finite molecule.
+    energy, forces, stress = system.energy_forces(compute_stress=False)
+    assert np.isfinite(energy)
+    assert stress is None
+
+
+def test_combined_model_periodic_stress_matches_finite_difference(tiny_combined_model):
+    atomic_numbers, positions, cell = oxygen_box()
+    system = System(
+        tiny_combined_model, atomic_numbers, positions, cell=cell, pbc=(True, True, True), device="cpu"
+    )
+    _, _, stress = system.energy_forces(compute_stress=True)
+    volume = system.volume()
+
+    eps = 1e-4
+    for m, n in [(0, 0), (1, 1), (2, 2)]:
+        strain = np.eye(3)
+        strain[m, n] += eps
+        system_plus = System(
+            tiny_combined_model,
+            atomic_numbers,
+            positions @ strain,
+            cell=cell @ strain,
+            pbc=(True, True, True),
+            device="cpu",
+        )
+        strain[m, n] -= 2 * eps
+        system_minus = System(
+            tiny_combined_model,
+            atomic_numbers,
+            positions @ strain,
+            cell=cell @ strain,
+            pbc=(True, True, True),
+            device="cpu",
+        )
+        e_plus, _, _ = system_plus.energy_forces()
+        e_minus, _, _ = system_minus.energy_forces()
+        numeric = (e_plus - e_minus) / (2 * eps)
+        analytic = volume * stress[0, m, n].item()
+        assert abs(numeric - analytic) < 1e-3 * max(1.0, abs(numeric)), (m, n, numeric, analytic)
+
+
+def test_npt_berendsen_rejects_non_periodic_or_non_cubic(tiny_model):
+    atomic_numbers, positions = water_geometry()
+    system = System(tiny_model, atomic_numbers, positions, pbc=(False, False, False), device="cpu")
+    with pytest.raises(ValueError):
+        npt_berendsen(
+            system, dt_fs=0.5, n_steps=1, temperature_K=300.0, friction=0.01,
+            pressure_bar=1.0,
+        )
+
+
+def test_npt_berendsen_runs_and_adjusts_volume_towards_target(tiny_model):
+    """A weak sanity check (not a convergence proof, given the short run a
+    fast test needs): starting from an expanded, low-pressure box, the
+    Berendsen barostat's volume should move in the direction that increases
+    pressure back toward a much higher target, not away from it."""
+    atomic_numbers, positions, cell = oxygen_box()
+    # Expand the box well beyond equilibrium, so the configurational pressure
+    # starts low/negative, and a high target pressure should drive it to
+    # compress back down.
+    expand = 1.15
+    system = System(
+        tiny_model,
+        atomic_numbers,
+        positions * expand,
+        cell=cell * expand,
+        pbc=(True, True, True),
+        device="cpu",
+    )
+    torch.manual_seed(0)
+    init_maxwell_boltzmann(system, temperature_K=300.0, seed=0)
+    volume0 = system.volume()
+
+    volumes = []
+
+    def cb(step, e_pot, e_kin, temperature, pressure_bar, volume):
+        volumes.append(volume)
+
+    npt_berendsen(
+        system,
+        dt_fs=0.5,
+        n_steps=200,
+        temperature_K=300.0,
+        friction=0.05,
+        pressure_bar=50000.0,  # a large target pressure to force compression
+        compressibility_bar=4.57e-5,
+        taup_fs=100.0,
+        seed=0,
+        callback=cb,
+    )
+
+    assert all(np.isfinite(system.positions.numpy()).ravel())
+    assert all(np.isfinite(system.cell.numpy()).ravel())
+    # The box should have shrunk (or at least not grown) under the large
+    # target pressure relative to where it started.
+    assert volumes[-1] < volume0
