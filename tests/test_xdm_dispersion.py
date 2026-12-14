@@ -535,3 +535,46 @@ def test_mace_xdm_dispersion_unsupported_element_raises():
         assert False, "expected ValueError"
     except ValueError as exc:
         assert "1" in str(exc) or "8" in str(exc)
+
+
+def test_xdm_z_damping_matches_hand_computation():
+    """XDM(Z): damping term C_n * z_damp / (Z_i + Z_j) in atomic units (postg edisp)."""
+    z_table = AtomicNumberTable([1, 6])  # H, C
+    ref = mlxdm_2x_polarizability_reference(z_table)
+    z_damp = 189594.0
+    module = XDMDispersionEnergy(
+        alpha_free=ref["alpha_free"], v_free=ref["v_free"], cutoff=14.0,
+        damping="z", z_damp=z_damp, atomic_numbers=z_table.zs,
+    )
+    positions = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    node_attrs = _build_two_atom_graph(z_table, [1, 6], positions)
+    batch = torch.zeros(2, dtype=torch.long)
+    M1_A, M2_A, M3_A, Veff_A = 2.0, 10.0, 100.0, 6.0
+    M1_B, M2_B, M3_B, Veff_B = 3.0, 20.0, 300.0, 25.0
+    xdm_atomic = torch.tensor([[M1_A, M2_A, M3_A, Veff_A], [M1_B, M2_B, M3_B, Veff_B]])
+    e_disp = module(positions=positions, node_attrs=node_attrs, batch=batch, num_graphs=1, xdm_atomic=xdm_atomic)
+
+    alpha_A = Veff_A * ref["alpha_free"][0] / ref["v_free"][0]
+    alpha_B = Veff_B * ref["alpha_free"][1] / ref["v_free"][1]
+    denom = M1_A / alpha_A + M1_B / alpha_B
+    C6 = M1_A * M1_B / denom
+    C8 = 1.5 * (M1_A * M2_B + M1_B * M2_A) / denom
+    C10 = 2.0 * (M1_A * M3_B + M3_A * M1_B + 2.1 * M2_A * M2_B) / denom
+    R = 3.0 / BOHR_TO_ANGSTROM
+    f = z_damp / (1 + 6)
+    expected = -(C6 / (R**6 + C6 * f) + C8 / (R**8 + C8 * f) + C10 / (R**10 + C10 * f))
+    assert np.isclose(e_disp.item(), expected, rtol=1e-10)
+
+    bj = XDMDispersionEnergy(alpha_free=ref["alpha_free"], v_free=ref["v_free"], cutoff=14.0)
+    e_bj = bj(positions=positions, node_attrs=node_attrs, batch=batch, num_graphs=1, xdm_atomic=xdm_atomic)
+    assert not np.isclose(e_disp.item(), e_bj.item())
+
+
+def test_xdm_z_damping_requires_atomic_numbers():
+    import pytest
+
+    ref = mlxdm_2x_polarizability_reference(AtomicNumberTable([1, 6]))
+    with pytest.raises(ValueError, match="atomic_numbers"):
+        XDMDispersionEnergy(alpha_free=ref["alpha_free"], v_free=ref["v_free"], damping="z")
+    with pytest.raises(ValueError, match="damping"):
+        XDMDispersionEnergy(alpha_free=ref["alpha_free"], v_free=ref["v_free"], damping="zz")

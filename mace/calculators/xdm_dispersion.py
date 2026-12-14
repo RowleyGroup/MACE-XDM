@@ -30,6 +30,10 @@ class MACEXDMDispersionCalculator(Calculator):
     combination as a normal ASE calculator. Finite molecules only (no
     PBC/stress support, since the dispersion sum currently uses a dense
     non-periodic pairwise distance matrix -- see ``XDMDispersionEnergy``).
+
+    ``damping="z"`` selects XDM(Z) damping (one parameter, ``z_damp``, default
+    the PBE0/aug-cc-pVTZ value) in place of Becke-Johnson ``a1``/``a2``; the
+    predicted moments and C6/C8/C10 are unchanged.
     """
 
     implemented_properties = ["energy", "free_energy", "forces"]
@@ -46,6 +50,8 @@ class MACEXDMDispersionCalculator(Calculator):
         alpha_free: Optional[np.ndarray] = None,
         v_free: Optional[np.ndarray] = None,
         dispersion_cache_skin: float = 2.0,
+        damping: str = "bj",
+        z_damp: Optional[float] = None,
         **kwargs,
     ):
         Calculator.__init__(self, **kwargs)
@@ -80,6 +86,9 @@ class MACEXDMDispersionCalculator(Calculator):
             a2=a2,
             use_position_cache=True,
             cache_skin=dispersion_cache_skin,
+            damping=damping,
+            atomic_numbers=xdm_z_table.zs,
+            **({} if z_damp is None else {"z_damp": z_damp}),
         )
 
         self.model = MACEXDMDispersion(
