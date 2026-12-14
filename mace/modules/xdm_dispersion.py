@@ -54,7 +54,7 @@
 #      between them -- MACEXDMDispersionCalculator does this automatically.
 ###########################################################################################
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -63,6 +63,8 @@ from mace.data.neighborhood import get_neighborhood
 from mace.tools.scatter import scatter_sum
 
 BOHR_TO_ANGSTROM = 0.529177249
+# XDM(Z) damping parameter for PBE0/aug-cc-pVTZ (postg xdm.param), atomic units
+XDM_Z_DAMP_PBE0 = 189594.0
 
 
 @torch.jit.unused
@@ -135,11 +137,29 @@ class XDMDispersionEnergy(torch.nn.Module):
         dense_max_nodes: int = _DENSE_MAX_NODES,
         use_position_cache: bool = False,
         cache_skin: float = 2.0,
+        damping: str = "bj",
+        z_damp: float = XDM_Z_DAMP_PBE0,
+        atomic_numbers: Optional[Sequence[int]] = None,
     ):
+        # damping: "bj" (Becke-Johnson, a1/a2) or "z" (XDM(Z), postg: the damping
+        # term of each C_n pair is C_n * z_damp / (Z_i + Z_j) in atomic units, so
+        # a1/a2 are unused). "z" needs atomic_numbers, the atomic number of each
+        # one-hot element column of node_attrs. C6/C8/C10 are the same for both.
         super().__init__()
+        if damping not in ("bj", "z"):
+            raise ValueError(f"damping must be 'bj' or 'z', not {damping!r}")
+        if damping == "z" and atomic_numbers is None:
+            raise ValueError("damping='z' needs atomic_numbers (one per node_attrs column)")
+        self.damping = damping
         alpha_free_t = torch.as_tensor(alpha_free, dtype=torch.get_default_dtype())
         v_free_t = torch.as_tensor(v_free, dtype=torch.get_default_dtype())
         _validate_shapes(alpha_free_t, v_free_t)
+        self.register_buffer("z_damp", torch.tensor(z_damp, dtype=torch.get_default_dtype()))
+        z_elem = torch.zeros_like(alpha_free_t) if atomic_numbers is None else torch.as_tensor(
+            list(atomic_numbers), dtype=torch.get_default_dtype())
+        if z_elem.shape != alpha_free_t.shape:
+            raise ValueError(f"atomic_numbers has {z_elem.numel()} entries, alpha_free {alpha_free_t.numel()}")
+        self.register_buffer("z_elem", z_elem)  # [n_elements]
         self.register_buffer("alpha_free", alpha_free_t)  # [n_elements]
         self.register_buffer("v_free", v_free_t)  # [n_elements]
         self.register_buffer("cutoff", torch.tensor(cutoff, dtype=torch.get_default_dtype()))
@@ -334,15 +354,10 @@ class XDMDispersionEnergy(torch.nn.Module):
 
         if edge_index is not None:
             idx_i, idx_j, r = self._periodic_pairs(positions, edge_index, shifts)
-        n_nodes = positions.shape[0]
-        if n_nodes > self.dense_max_nodes:
+        elif positions.shape[0] > self.dense_max_nodes:
             idx_i, idx_j, r = self._sparse_pairs(positions, batch, num_graphs)
         else:
-            n_nodes = positions.shape[0]
-            if n_nodes > self._DENSE_MAX_NODES:
-                idx_i, idx_j, r = self._sparse_pairs(positions, batch, num_graphs)
-            else:
-                idx_i, idx_j, r = self._dense_pairs(positions, batch)
+            idx_i, idx_j, r = self._dense_pairs(positions, batch)
 
         if idx_i.numel() == 0:
             zeros = torch.zeros(num_graphs, dtype=positions.dtype, device=positions.device)
@@ -369,14 +384,22 @@ class XDMDispersionEnergy(torch.nn.Module):
         c8 = c8.clamp_min(1e-12)
         c10 = c10.clamp_min(1e-12)
 
-        r_crit = (
-            torch.sqrt(c8 / c6) + torch.pow(c10 / c6, 0.25) + torch.sqrt(c10 / c8)
-        ) / 3.0  # bohr
-        r_vdw = self.a2 + self.a1 * r_crit * self.bohr_to_angstrom  # Angstrom
+        b = self.bohr_to_angstrom
+        if self.damping == "bj":
+            r_crit = (
+                torch.sqrt(c8 / c6) + torch.pow(c10 / c6, 0.25) + torch.sqrt(c10 / c8)
+            ) / 3.0  # bohr
+            r_vdw = self.a2 + self.a1 * r_crit * b  # Angstrom
+            d6, d8, d10 = r_vdw.pow(6), r_vdw.pow(8), r_vdw.pow(10)
+        else:
+            # XDM(Z): C_n * z_damp / (Z_i + Z_j) in bohr^n, converted to Angstrom^n
+            z_atom = torch.matmul(node_attrs, self.z_elem.to(dtype=node_attrs.dtype))
+            zinvz = self.z_damp / (z_atom[idx_i] + z_atom[idx_j])
+            d6, d8, d10 = c6 * zinvz * b.pow(6), c8 * zinvz * b.pow(8), c10 * zinvz * b.pow(10)
 
-        e6_pair = -c6 / (r.pow(6) + r_vdw.pow(6)) * self.bohr_to_angstrom.pow(6)
-        e8_pair = -c8 / (r.pow(8) + r_vdw.pow(8)) * self.bohr_to_angstrom.pow(8)
-        e10_pair = -c10 / (r.pow(10) + r_vdw.pow(10)) * self.bohr_to_angstrom.pow(10)
+        e6_pair = -c6 / (r.pow(6) + d6) * b.pow(6)
+        e8_pair = -c8 / (r.pow(8) + d8) * b.pow(8)
+        e10_pair = -c10 / (r.pow(10) + d10) * b.pow(10)
 
         graph_idx = batch[idx_i]
         total = scatter_sum(

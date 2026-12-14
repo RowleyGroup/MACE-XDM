@@ -41,6 +41,10 @@ class MACEXDMDispersionCalculator(Calculator):
     in particular cubic) cells have been validated for MD use here; a
     general triclinic cell is accepted by the underlying neighbor search but
     is not exercised by this project's own tests/GPU MD engine.
+
+    ``damping="z"`` selects XDM(Z) damping (one parameter, ``z_damp``, default
+    the PBE0/aug-cc-pVTZ value) in place of the default Becke-Johnson damping
+    (``a1``/``a2``); the predicted moments and C6/C8/C10 are unchanged.
     """
 
     implemented_properties = ["energy", "free_energy", "forces", "stress"]
@@ -57,6 +61,8 @@ class MACEXDMDispersionCalculator(Calculator):
         alpha_free: Optional[np.ndarray] = None,
         v_free: Optional[np.ndarray] = None,
         dispersion_cache_skin: float = 2.0,
+        damping: str = "bj",
+        z_damp: Optional[float] = None,
         **kwargs,
     ):
         Calculator.__init__(self, **kwargs)
@@ -91,6 +97,9 @@ class MACEXDMDispersionCalculator(Calculator):
             a2=a2,
             use_position_cache=True,
             cache_skin=dispersion_cache_skin,
+            damping=damping,
+            atomic_numbers=xdm_z_table.zs,
+            **({} if z_damp is None else {"z_damp": z_damp}),
         )
 
         self.model = MACEXDMDispersion(
@@ -110,6 +119,7 @@ class MACEXDMDispersionCalculator(Calculator):
             if r_max is not None
             else max(float(xdm_model.r_max.item()), float(short_range_model.r_max.item()))
         )
+        self.dispersion_cutoff = dispersion_cutoff
         self._last_atoms_id: Optional[int] = None
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):

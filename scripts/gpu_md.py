@@ -857,6 +857,7 @@ def load_combined_model(
     a1: float = 0.4186,
     a2: float = 2.6791,
     dispersion_cache_skin: float = 2.0,
+    damping: str = "bj",
 ) -> torch.nn.Module:
     """Build a MACEXDMDispersion combined potential (macepbe0 + macexdm) from
     a short-range MACE-PBE0 model and a trained AtomicXDMMACE model, matching
@@ -891,6 +892,8 @@ def load_combined_model(
         a2=a2,
         use_position_cache=True,
         cache_skin=dispersion_cache_skin,
+        damping=damping,
+        atomic_numbers=xdm_z_table.zs,
     )
 
     model = MACEXDMDispersion(
@@ -915,6 +918,10 @@ def main() -> None:
         "runs the demo against the combined macepbe0+macexdm potential instead of "
         "the bare --model.",
     )
+    parser.add_argument(
+        "--damping", choices=("bj", "z"), default="bj",
+        help="Dispersion damping with --xdm-model: Becke-Johnson (default) or XDM(Z)",
+    )
     parser.add_argument("--xyz", default=None, help="Optional (extended) XYZ file to load")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--fmax", type=float, default=0.03, help="Force convergence, eV/Angstrom")
@@ -935,7 +942,9 @@ def main() -> None:
                 "only supports finite (non-periodic) molecules, not the default "
                 "periodic Cu demo structure."
             )
-        model = load_combined_model(args.model, args.xdm_model, device=args.device)
+        model = load_combined_model(
+            args.model, args.xdm_model, device=args.device, damping=args.damping
+        )
     else:
         model = load_pbe0_model(args.model, device=args.device)
 
