@@ -119,6 +119,7 @@ class MACEXDMDispersionCalculator(Calculator):
             if r_max is not None
             else max(float(xdm_model.r_max.item()), float(short_range_model.r_max.item()))
         )
+        self.dispersion_cutoff = dispersion_cutoff
         self._last_atoms_id: Optional[int] = None
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
