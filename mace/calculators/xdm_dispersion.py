@@ -56,6 +56,7 @@ class MACEXDMDispersionCalculator(Calculator):
         a2: float = 2.6791,
         alpha_free: Optional[np.ndarray] = None,
         v_free: Optional[np.ndarray] = None,
+        dispersion_cache_skin: float = 2.0,
         **kwargs,
     ):
         Calculator.__init__(self, **kwargs)
@@ -78,8 +79,18 @@ class MACEXDMDispersionCalculator(Calculator):
             ref = mlxdm_2x_polarizability_reference(xdm_z_table)
             alpha_free = ref["alpha_free"]
             v_free = ref["v_free"]
+        # use_position_cache=True: an ASE Dynamics/Optimizer calls calculate()
+        # on this same Atoms object over and over with small per-step moves --
+        # exactly the case the Verlet-skin pair cache is safe and built for
+        # (see XDMDispersionEnergy's module docstring).
         dispersion_energy = XDMDispersionEnergy(
-            alpha_free=alpha_free, v_free=v_free, cutoff=dispersion_cutoff, a1=a1, a2=a2
+            alpha_free=alpha_free,
+            v_free=v_free,
+            cutoff=dispersion_cutoff,
+            a1=a1,
+            a2=a2,
+            use_position_cache=True,
+            cache_skin=dispersion_cache_skin,
         )
 
         self.model = MACEXDMDispersion(
@@ -90,8 +101,16 @@ class MACEXDMDispersionCalculator(Calculator):
         self.model.eval()
 
         self.z_table = xdm_z_table
-        self.r_max = r_max if r_max is not None else float(xdm_model.r_max.item())
-        self.dispersion_cutoff = dispersion_cutoff
+        # Both sub-models share the one AtomicData graph built below; it must be
+        # cut off at least as wide as either model needs, or the short-range
+        # model silently loses real within-its-cutoff neighbors whenever its
+        # r_max exceeds the XDM model's.
+        self.r_max = (
+            r_max
+            if r_max is not None
+            else max(float(xdm_model.r_max.item()), float(short_range_model.r_max.item()))
+        )
+        self._last_atoms_id: Optional[int] = None
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         Calculator.calculate(self, atoms)
@@ -106,6 +125,17 @@ class MACEXDMDispersionCalculator(Calculator):
             raise ValueError(
                 "stress is undefined for a non-periodic (pbc all False) structure."
             )
+
+        # The dispersion position cache (use_position_cache=True above) can only
+        # tell structures apart by shape/displacement, not identity -- reusing
+        # this calculator across distinct Atoms objects (e.g. a screening loop
+        # over many molecules) would otherwise silently reuse a previous
+        # molecule's stale pair list. An ASE Dynamics/Optimizer loop keeps
+        # calling calculate() on the SAME Atoms object, so id(atoms) alone
+        # distinguishes "still the same trajectory" from "a different molecule".
+        if id(atoms) != self._last_atoms_id:
+            self.model.dispersion_energy.reset_cache()
+            self._last_atoms_id = id(atoms)
 
         targets = np.zeros((len(atoms), 4))
         with torch_tools.default_dtype(self.default_dtype):

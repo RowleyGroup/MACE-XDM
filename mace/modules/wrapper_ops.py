@@ -130,30 +130,48 @@ def with_scatter_sum(conv_tp: torch.nn.Module) -> torch.nn.Module:
     conv_tp.forward = types.MethodType(forward, conv_tp)
     return conv_tp
 
+class CueqConvFusionWrapper(torch.nn.Module):
+    """A serializable wrapper around cuet.SegmentedPolynomial / mptp.ff.
 
-def with_cueq_conv_fusion(conv_tp: torch.nn.Module, polynomial) -> torch.nn.Module:
-    """Wraps a cuet.SegmentedPolynomial to use conv fusion"""
-    # cuet.SegmentedPolynomial silently downgrades to SegmentedPolynomialNaive
-    # when cuequivariance_ops_torch cannot be imported: it warns and sets
-    # .method to "naive" even though uniform_1d was requested. The naive path
-    # has no fused conv (and no buffer_num_segments/operand_extent), so refuse
-    # here instead of letting it surface later as a missing-attribute crash.
-    method = getattr(conv_tp, "method", None)
-    if method != "uniform_1d":
-        raise RuntimeError(
-            "cuEquivariance conv fusion needs the uniform_1d kernels, but "
-            f"cuequivariance selected method={method!r} "
-            f"({type(getattr(conv_tp, 'm', None)).__name__}). That means "
-            "cuequivariance_ops_torch could not be imported. Check that the "
-            "installed cueq-cuda-* extra matches torch.version.cuda."
-        )
+    It adapts MACE conv-style forward:
 
-    conv_tp.original_forward = conv_tp.forward
-    # operands[0] is the weight operand; its size is num_segments * extent,
-    # the same product the fused implementation exposes through
-    # buffer_num_segments/operand_extent. Reading it from the descriptor keeps
-    # this independent of which backend cuequivariance selected.
-    conv_tp.weight_numel = polynomial.operands[0].size
+        forward(node_feats, edge_attrs, tp_weights, edge_index)
+
+    to cuEq SegmentedPolynomial forward:
+
+        forward([tp_weights, node_feats, edge_attrs], input_indices, output_shapes, output_indices)
+    """
+
+    def __init__(self, conv_tp: torch.nn.Module, polynomial):
+        super().__init__()
+
+        # cuet.SegmentedPolynomial silently downgrades to SegmentedPolynomialNaive
+        # when cuequivariance_ops_torch cannot be imported: it warns and sets
+        # .method to "naive" even though uniform_1d was requested. The naive path
+        # has no fused conv, so refuse here instead of letting it surface later,
+        # far from the cause, as a missing attribute on the implementation object.
+        method = getattr(conv_tp, "method", None)
+        if method != "uniform_1d":
+            raise RuntimeError(
+                "cuEquivariance conv fusion needs the uniform_1d kernels, but "
+                f"cuequivariance selected method={method!r} "
+                f"({type(getattr(conv_tp, 'm', None)).__name__}). That means "
+                "cuequivariance_ops_torch could not be imported. Check that the "
+                "installed cueq-cuda-* extra matches torch.version.cuda, and note "
+                "the ops wheel links a specific cuBLAS while declaring only a "
+                "floor, so it can resolve against a cuBLAS it was not built for."
+            )
+
+        self.conv_tp = conv_tp
+        # operands[0] is the weight operand; its size is num_segments * extent,
+        # the same product the fused implementation exposes through
+        # buffer_num_segments/operand_extent. Reading it from the descriptor keeps
+        # this independent of which backend cuequivariance selected.
+        self.weight_numel = polynomial.operands[0].size
+
+    @property
+    def m(self):
+        return self.conv_tp.m
 
     def forward(
         self,
@@ -164,15 +182,18 @@ def with_cueq_conv_fusion(conv_tp: torch.nn.Module, polynomial) -> torch.nn.Modu
     ) -> torch.Tensor:
         sender = edge_index[0]
         receiver = edge_index[1]
-        return self.original_forward(
+
+        return self.conv_tp(
             [tp_weights, node_feats, edge_attrs],
             {1: sender},
             {0: node_feats},
             {0: receiver},
         )[0]
 
-    conv_tp.forward = types.MethodType(forward, conv_tp)
-    return conv_tp
+
+def with_cueq_conv_fusion(conv_tp: torch.nn.Module, polynomial) -> torch.nn.Module:
+    """Wraps a cuet.SegmentedPolynomial / ConvTensorProduct to use conv fusion."""
+    return CueqConvFusionWrapper(conv_tp, polynomial)
 
 
 def with_oeq_conv_fusion(

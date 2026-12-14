@@ -7,6 +7,7 @@ import argparse
 import glob
 import json
 import logging
+import math
 import time
 from functools import partial
 from pathlib import Path
@@ -22,6 +23,7 @@ from mace.data import (
     discover_atomic_number_table,
     discover_molecule_names,
     mlxdm_2x_reference_stats,
+    split_molecule_names,
 )
 from mace.modules import (
     AtomicXDMMACE,
@@ -147,8 +149,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--interaction_first",
-        default="RealAgnosticInteractionBlock",
+        default="RealAgnosticResidualInteractionBlock",
         choices=list(interaction_classes.keys()),
+        help="Matches mace_run_train_pbe0's and stock mace_run_train's own "
+        "default -- keep this the same in both if you plan to "
+        "--foundation_model warm-start an XDM fine-tune from a PBE0 model, "
+        "since a mismatched first interaction block silently weakens the "
+        "backbone-tensor transplant.",
     )
     parser.add_argument("--num_interactions", type=int, default=2)
     parser.add_argument("--hidden_irreps", default="128x0e + 128x1o")
@@ -211,7 +218,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--patience",
         type=int,
         default=20,
-        help="Epochs without validation improvement before early stopping.",
+        help="Evaluations (one every --eval_interval epochs, not every "
+        "epoch) without validation improvement before early stopping.",
     )
     parser.add_argument(
         "--lr_factor",
@@ -313,49 +321,6 @@ def resolve_z_table(args: argparse.Namespace, train_files: List[str]) -> AtomicN
         # molecule in (potentially very large) --train_files for its elements.
         return default_mlxdm_2x_atomic_number_table()
     return discover_atomic_number_table(train_files, species_key=args.species_key)
-
-
-def split_molecule_names(
-    args: argparse.Namespace,
-    train_files: List[str],
-    valid_files: Optional[List[str]],
-    test_files: Optional[List[str]],
-) -> Dict[str, List[str]]:
-    """Split molecule names into disjoint train/valid/test sets.
-
-    Explicit --valid_files/--test_files are used as-is (and removed from the
-    training pool); everything else is drawn by molecule identity from
-    --train_files, so a single merged file can be split into all three parts
-    at once via --valid_fraction/--test_fraction.
-    """
-    all_names = discover_molecule_names(train_files)
-    remaining = set(all_names)
-
-    valid_names: Optional[List[str]] = None
-    if args.valid_files is not None:
-        valid_names = discover_molecule_names(valid_files)
-        remaining -= set(valid_names)
-
-    test_names: Optional[List[str]] = None
-    if args.test_files is not None:
-        test_names = discover_molecule_names(test_files)
-        remaining -= set(test_names)
-
-    rng = np.random.RandomState(args.seed)
-    shuffled = sorted(remaining)
-    rng.shuffle(shuffled)
-
-    if valid_names is None:
-        n_valid = max(1, int(round(len(all_names) * args.valid_fraction)))
-        valid_names = shuffled[:n_valid]
-        shuffled = shuffled[n_valid:]
-    if test_names is None:
-        n_test = max(1, int(round(len(all_names) * args.test_fraction)))
-        test_names = shuffled[:n_test]
-        shuffled = shuffled[n_test:]
-
-    train_names = shuffled
-    return {"train": train_names, "valid": valid_names, "test": test_names}
 
 
 def dataloader_worker_init_fn(_worker_id: int, default_dtype: str) -> None:
@@ -503,6 +468,14 @@ def warm_start_from_foundation_model(
 def main():
     args = build_parser().parse_args()
 
+    # DataLoader workers hand tensors back to the main process via mmap'd
+    # shared-memory files under the default "file_descriptor" strategy. On
+    # Alliance Canada compute nodes /dev/shm is small and not scaled to
+    # --mem-per-cpu, so a full pass with num_workers>0 can die with
+    # "unable to mmap ...: Cannot allocate memory". "file_system" instead
+    # uses named temp files and isn't subject to that cap.
+    torch.multiprocessing.set_sharing_strategy("file_system")
+
     Path(args.log_dir).mkdir(parents=True, exist_ok=True)
     Path(args.checkpoints_dir).mkdir(parents=True, exist_ok=True)
     Path(args.model_dir).mkdir(parents=True, exist_ok=True)
@@ -530,7 +503,15 @@ def main():
     z_table = resolve_z_table(args, train_files)
     logging.info(f"Atomic number table: {z_table}")
 
-    names = split_molecule_names(args, train_files, valid_files, test_files)
+    names = split_molecule_names(
+        train_files,
+        valid_files,
+        test_files,
+        target_keys,
+        valid_fraction=args.valid_fraction,
+        test_fraction=args.test_fraction,
+        seed=args.seed,
+    )
     logging.info(
         f"Training molecules: {len(names['train'])}, "
         f"validation molecules: {len(names['valid'])}, "
@@ -659,6 +640,18 @@ def main():
 
     if args.foundation_model and not latest_path.exists():
         warm_start_from_foundation_model(model, args.foundation_model, device)
+    elif args.foundation_model and latest_path.exists() and not args.restart_latest:
+        # latest_path existing takes precedence over warm-starting fresh (we
+        # won't silently discard a checkpoint from a previous run), but that
+        # was previously silent: with --restart_latest also not passed, the
+        # model fell all the way through to random initialization with no
+        # indication --foundation_model was ever ignored.
+        logging.warning(
+            f"{latest_path} already exists, so --foundation_model warm-start "
+            "is being skipped (pass --restart_latest to resume training from "
+            "it instead). Model is at random initialization. If you meant to "
+            "warm-start fresh, remove that checkpoint file first."
+        )
 
     if args.restart_latest and latest_path.exists():
         checkpoint = torch.load(latest_path, map_location=device, weights_only=False)
@@ -717,6 +710,17 @@ def main():
             metrics = evaluate(
                 model, valid_loader, device, loss_weights, len(target_keys)
             )
+            if math.isnan(metrics["loss"]):
+                # best_path is only ever written below when loss improves on
+                # best_valid_loss -- "NaN < anything" is always False in
+                # Python, so if this is ever reached the file is never
+                # created, and the unconditional torch.load(best_path) after
+                # the training loop crashes with a confusing FileNotFoundError
+                # that hides the actual cause. Fail loudly here instead.
+                raise RuntimeError(
+                    f"Validation loss is NaN at epoch {epoch} -- training has "
+                    "diverged. Try a lower --lr, or enable --clip_grad_norm."
+                )
             lr_before = optimizer.param_groups[0]["lr"]
             scheduler.step(metrics["loss"])
             lr_after = optimizer.param_groups[0]["lr"]
