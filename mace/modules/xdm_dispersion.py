@@ -67,6 +67,21 @@ BOHR_TO_ANGSTROM = 0.529177249
 XDM_Z_DAMP_PBE0 = 189594.0
 
 
+# Switching starts at this fraction of the cutoff (MLXDM's cutoff_function default).
+SWITCH_ON_RATIO = 0.66
+
+
+def switching_function(r: torch.Tensor, cutoff: torch.Tensor) -> torch.Tensor:
+    """CHARMM switching function (Brooks et al., J. Comput. Chem. 4, 187, 1983):
+    1 below r_on = SWITCH_ON_RATIO * cutoff, 0 beyond cutoff, and in between
+    (rc^2 - r^2)^2 (rc^2 + 2 r^2 - 3 r_on^2) / (rc^2 - r_on^2)^3. Same form and
+    r_on as torchanipbe0.dispersion.utils.cutoff_function (MLXDM2, XDM-CC)."""
+    r2, rc2 = r.pow(2), cutoff.pow(2)
+    ron2 = (SWITCH_ON_RATIO * cutoff).pow(2)
+    s = (rc2 - r2).pow(2) * (rc2 + 2.0 * r2 - 3.0 * ron2) / (rc2 - ron2).pow(3)
+    return torch.where(r2 < ron2, torch.ones_like(r), torch.where(r2 > rc2, torch.zeros_like(r), s))
+
+
 @torch.jit.unused
 def _validate_shapes(alpha_free: torch.Tensor, v_free: torch.Tensor) -> None:
     assert alpha_free.shape == v_free.shape
@@ -140,17 +155,22 @@ class XDMDispersionEnergy(torch.nn.Module):
         damping: str = "bj",
         z_damp: float = XDM_Z_DAMP_PBE0,
         atomic_numbers: Optional[Sequence[int]] = None,
+        switching: bool = True,
     ):
         # damping: "bj" (Becke-Johnson, a1/a2) or "z" (XDM(Z), postg: the damping
         # term of each C_n pair is C_n * z_damp / (Z_i + Z_j) in atomic units, so
         # a1/a2 are unused). "z" needs atomic_numbers, the atomic number of each
         # one-hot element column of node_attrs. C6/C8/C10 are the same for both.
+        #
+        # switching: multiply each pair energy by switching_function, so energy and
+        # forces go smoothly to zero at the cutoff. False truncates at the cutoff.
         super().__init__()
         if damping not in ("bj", "z"):
             raise ValueError(f"damping must be 'bj' or 'z', not {damping!r}")
         if damping == "z" and atomic_numbers is None:
             raise ValueError("damping='z' needs atomic_numbers (one per node_attrs column)")
         self.damping = damping
+        self.switching = switching
         alpha_free_t = torch.as_tensor(alpha_free, dtype=torch.get_default_dtype())
         v_free_t = torch.as_tensor(v_free, dtype=torch.get_default_dtype())
         _validate_shapes(alpha_free_t, v_free_t)
@@ -400,6 +420,9 @@ class XDMDispersionEnergy(torch.nn.Module):
         e6_pair = -c6 / (r.pow(6) + d6) * b.pow(6)
         e8_pair = -c8 / (r.pow(8) + d8) * b.pow(8)
         e10_pair = -c10 / (r.pow(10) + d10) * b.pow(10)
+        if self.switching:
+            s = switching_function(r, self.cutoff.to(dtype=r.dtype))
+            e6_pair, e8_pair, e10_pair = e6_pair * s, e8_pair * s, e10_pair * s
 
         graph_idx = batch[idx_i]
         total = scatter_sum(

@@ -25,4 +25,8 @@ composite = MACEXDMDispersionCalculator(
 The default dispersion damping is Becke-Johnson. Pass `damping="z"` to
 `MACEXDMDispersionCalculator` for XDM(Z) damping (default parameter: PBE0/aug-cc-pVTZ).
 
+Pair dispersion energies are switched smoothly to zero between 9.24 and 14 Angstrom, as in
+MLXDM2. Pass `switching=False` to truncate at 14 Angstrom instead, which was the behaviour
+before this option was added.
+
 md5 (first 12 hex digits): mace-pbe0_2_s2.model d339e1074ba0, xdm_element.model c9756cd74f95.

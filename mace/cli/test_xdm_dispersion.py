@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dispersion_cutoff", type=float, default=14.0, help="XDM pairwise cutoff, Angstrom."
     )
+    parser.add_argument(
+        "--no_switching",
+        action="store_true",
+        help="truncate the dispersion sum at the cutoff instead of switching it smoothly to zero",
+    )
     parser.add_argument("--bj_a1", type=float, default=0.4186)
     parser.add_argument("--bj_a2", type=float, default=2.6791)
     parser.add_argument("--output_dir", default="test_dispersion_results")
@@ -164,6 +169,7 @@ def main():
         cutoff=args.dispersion_cutoff,
         a1=args.bj_a1,
         a2=args.bj_a2,
+        switching=not args.no_switching,
     ).to(device)
 
     test_files = expand_file_patterns(args.test_files)

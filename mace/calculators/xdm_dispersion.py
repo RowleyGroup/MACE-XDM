@@ -45,6 +45,10 @@ class MACEXDMDispersionCalculator(Calculator):
     ``damping="z"`` selects XDM(Z) damping (one parameter, ``z_damp``, default
     the PBE0/aug-cc-pVTZ value) in place of the default Becke-Johnson damping
     (``a1``/``a2``); the predicted moments and C6/C8/C10 are unchanged.
+
+    ``switching=True`` (default) switches each pair energy smoothly to zero
+    between 0.66 * ``dispersion_cutoff`` and ``dispersion_cutoff``, as in MLXDM2;
+    ``switching=False`` truncates at the cutoff.
     """
 
     implemented_properties = ["energy", "free_energy", "forces", "stress"]
@@ -63,6 +67,7 @@ class MACEXDMDispersionCalculator(Calculator):
         dispersion_cache_skin: float = 2.0,
         damping: str = "bj",
         z_damp: Optional[float] = None,
+        switching: bool = True,
         **kwargs,
     ):
         Calculator.__init__(self, **kwargs)
@@ -99,6 +104,7 @@ class MACEXDMDispersionCalculator(Calculator):
             cache_skin=dispersion_cache_skin,
             damping=damping,
             atomic_numbers=xdm_z_table.zs,
+            switching=switching,
             **({} if z_damp is None else {"z_damp": z_damp}),
         )
 

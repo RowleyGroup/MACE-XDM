@@ -784,3 +784,51 @@ def test_mace_xdm_dispersion_combined_periodic_stress_matches_finite_difference(
         assert abs(numeric_dE_deps - analytic_dE_deps) < 1e-3 * max(1.0, abs(numeric_dE_deps)), (
             m, n, numeric_dE_deps, analytic_dE_deps
         )
+
+
+def _pair_energy(module, z_table, r):
+    positions = torch.zeros(2, 3)
+    positions[1, 0] = r
+    positions.requires_grad_(True)
+    e = module(
+        positions=positions, node_attrs=_build_two_atom_graph(z_table, [1, 6], positions),
+        batch=torch.zeros(2, dtype=torch.long), num_graphs=1,
+        xdm_atomic=torch.tensor([[2.0, 10.0, 100.0, 6.0], [3.0, 20.0, 300.0, 25.0]]),
+    ).sum()
+    if not e.requires_grad:  # no pair within the cutoff
+        return e.item(), 0.0
+    f = -torch.autograd.grad(e, positions)[0][1, 0]
+    return e.item(), f.item()
+
+
+@pytest.mark.parametrize("damping", ["bj", "z"])
+@pytest.mark.parametrize("dense_max_nodes", [2048, 1])
+def test_xdm_dispersion_switching(damping, dense_max_nodes):
+    """Default: unchanged below 0.66*cutoff, CHARMM switching function up to the
+    cutoff, energy and force continuous at both ends. switching=False truncates."""
+    z_table = AtomicNumberTable([1, 6])
+    ref = mlxdm_2x_polarizability_reference(z_table)
+    kw = dict(alpha_free=ref["alpha_free"], v_free=ref["v_free"], cutoff=14.0, damping=damping,
+              atomic_numbers=[1, 6], dense_max_nodes=dense_max_nodes)
+    on, off = XDMDispersionEnergy(**kw), XDMDispersionEnergy(switching=False, **kw)
+    assert on.switching and not off.switching
+    ro, rc = 9.24, 14.0
+
+    assert _pair_energy(on, z_table, 5.0) == pytest.approx(_pair_energy(off, z_table, 5.0), rel=1e-12)
+
+    r = 11.5
+    s = (rc**2 - r**2) ** 2 * (rc**2 + 2 * r**2 - 3 * ro**2) / (rc**2 - ro**2) ** 3
+    assert 0.0 < s < 1.0
+    e_on, f_on = _pair_energy(on, z_table, r)
+    assert e_on == pytest.approx(s * _pair_energy(off, z_table, r)[0], rel=1e-10)
+    h = 1e-4
+    numeric = -(_pair_energy(on, z_table, r + h)[0] - _pair_energy(on, z_table, r - h)[0]) / (2 * h)
+    assert f_on == pytest.approx(numeric, rel=1e-5)
+
+    # Without switching, e_cut and f_cut are what is dropped at once at the cutoff.
+    e_cut, f_cut = _pair_energy(off, z_table, rc - 1e-6)
+    for r_edge in (ro, rc):
+        (e_lo, f_lo), (e_hi, f_hi) = (_pair_energy(on, z_table, r_edge + d) for d in (-1e-6, 1e-6))
+        assert abs(e_hi - e_lo) < 1e-4 * abs(e_cut)
+        assert abs(f_hi - f_lo) < 1e-4 * abs(f_cut)
+    assert _pair_energy(on, z_table, rc + 0.1) == (0.0, 0.0)
